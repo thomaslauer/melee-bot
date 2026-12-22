@@ -1,0 +1,11 @@
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+runs/
+mlruns/
+data/
+*.pt
+*.slp
+.DS_Store
+third_party/
