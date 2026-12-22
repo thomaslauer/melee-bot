@@ -200,7 +200,39 @@ class CurriculumManager:
         return False
 
     def register_checkpoint(self, path: str) -> None:
-        self.checkpoints.append(path)
+        if path not in self.checkpoints:
+            self.checkpoints.append(path)
+
+    def state_dict(self) -> dict:
+        return {
+            "level_idx": self.level_idx,
+            "win_history": list(self.win_history),
+            "checkpoints": list(self.checkpoints),
+            "self_play_active": self.self_play_active,
+        }
+
+    def load_state_dict(self, state: dict) -> None:
+        max_idx = max(0, len(self.cfg.curriculum_levels) - 1)
+        self.level_idx = int(min(max(0, state.get("level_idx", 0)), max_idx))
+        self.win_history = deque(
+            [float(x) for x in state.get("win_history", [])],
+            maxlen=self.cfg.curriculum_window,
+        )
+        self.checkpoints = [
+            p for p in state.get("checkpoints", []) if Path(p).exists()
+        ]
+        self.self_play_active = bool(state.get("self_play_active", False))
+
+    def restore_cpu_level(self, cpu_level: int) -> None:
+        """Fallback restoration for older checkpoints storing only `cpu_level`."""
+        for idx, lvl in enumerate(self.cfg.curriculum_levels):
+            if lvl >= cpu_level:
+                self.level_idx = idx
+                break
+        else:
+            self.level_idx = len(self.cfg.curriculum_levels) - 1
+        if self.current_cpu_level >= self.cfg.enable_self_play_after_level:
+            self.self_play_active = True
 
     def sample_opponent_spec(self) -> dict:
         if (
@@ -214,6 +246,18 @@ class CurriculumManager:
             chosen = str(np.random.choice(self.checkpoints, p=weights))
             return {"kind": "checkpoint", "path": chosen}
         return {"kind": "cpu", "level": self.current_cpu_level}
+
+
+def compute_schedules(
+    global_step: int, ppo_cfg: PPOConfig, base_shaping_scale: float
+) -> Tuple[float, float, float]:
+    """Return `(lr_now, ent_now, shaping_now)` as a continuous function of `global_step`."""
+    frac = min(1.0, max(0.0, global_step / max(1, ppo_cfg.total_steps)))
+    lr_now = ppo_cfg.learning_rate + frac * (ppo_cfg.lr_end - ppo_cfg.learning_rate)
+    ent_now = ppo_cfg.ent_coef_start + frac * (ppo_cfg.ent_coef_end - ppo_cfg.ent_coef_start)
+    shaping_frac = max(0.0, 1.0 - global_step / max(1, ppo_cfg.shaping_anneal_steps))
+    shaping_now = shaping_frac * base_shaping_scale
+    return float(lr_now), float(ent_now), float(shaping_now)
 
 
 def train_ppo(
@@ -243,15 +287,27 @@ def train_ppo(
     device = torch.device(ppo_cfg.device)
     cont_dim = continuous_obs_dim(env_cfg.max_projectiles)
 
+    resume_meta: dict = {}
     if resume_from:
-        policy, _ = RecurrentActorCritic.load(resume_from, device=device)
+        policy, resume_meta = RecurrentActorCritic.load(resume_from, device=device)
     else:
         policy = RecurrentActorCritic(
             continuous_dim=cont_dim, action_dims=ACTION_DIMS, config=model_cfg
         ).to(device)
 
     optimizer = torch.optim.Adam(policy.parameters(), lr=ppo_cfg.learning_rate, eps=1e-5)
+    if "optimizer_state_dict" in resume_meta:
+        optimizer.load_state_dict(resume_meta["optimizer_state_dict"])
+
     curriculum = CurriculumManager(ppo_cfg)
+    if "curriculum_state" in resume_meta:
+        curriculum.load_state_dict(resume_meta["curriculum_state"])
+    elif "cpu_level" in resume_meta:
+        curriculum.restore_cpu_level(int(resume_meta["cpu_level"]))
+    # Also pick up any existing checkpoints in save_dir/checkpoints/
+    for existing_ckpt in sorted(ckpt_dir.glob("ckpt_step_*.pt")):
+        curriculum.register_checkpoint(str(existing_ckpt))
+
     env_cfg.cpu_level = curriculum.current_cpu_level
 
     vec_env = MeleeVecEnv(
@@ -269,9 +325,25 @@ def train_ppo(
     )
 
     steps_per_update = ppo_cfg.rollout_steps * ppo_cfg.num_workers
-    num_updates = max(1, ppo_cfg.total_steps // steps_per_update)
-    global_step = 0
+    start_step = int(resume_meta.get("global_step", 0))
+    start_update = int(resume_meta.get("update", 0))
+    global_step = start_step
+    remaining_steps = max(0, ppo_cfg.total_steps - start_step)
+    num_updates = max(1, remaining_steps // steps_per_update) if remaining_steps > 0 else 0
+    total_updates = start_update + num_updates
     latest_path = save_dir / "latest.pt"
+
+    if resume_from:
+        lr_init, ent_init, shaping_init = compute_schedules(
+            global_step, ppo_cfg, env_cfg.shaping_scale
+        )
+        print(
+            f"Resumed from {resume_from} at step={global_step} (update={start_update}) | "
+            f"LR={lr_init:.2e} | Ent={ent_init:.4f} | Shaping={shaping_init:.3f} | "
+            f"CPU=Lv{curriculum.current_cpu_level} | "
+            f"OptimizerRestored={'optimizer_state_dict' in resume_meta}",
+            flush=True,
+        )
 
     with mlflow_ctx:
         if ppo_cfg.enable_mlflow:
@@ -283,6 +355,8 @@ def train_ppo(
                     for k, v in asdict(ppo_cfg).items()
                     if not k.startswith("mlflow_")
                 },
+                "resume.from": str(resume_from) if resume_from else "",
+                "resume.start_step": start_step,
             }
             mlflow.log_params(params)
 
@@ -295,16 +369,13 @@ def train_ppo(
             recent_stock_diffs: Deque[float] = deque(maxlen=50)
             start_time = time.perf_counter()
 
-            for update in range(1, num_updates + 1):
-                frac = (update - 1) / max(1, num_updates)
-                lr_now = ppo_cfg.learning_rate + frac * (ppo_cfg.lr_end - ppo_cfg.learning_rate)
-                ent_now = ppo_cfg.ent_coef_start + frac * (ppo_cfg.ent_coef_end - ppo_cfg.ent_coef_start)
+            for update in range(start_update + 1, total_updates + 1):
+                lr_now, ent_now, shaping_now = compute_schedules(
+                    global_step, ppo_cfg, env_cfg.shaping_scale
+                )
                 for pg in optimizer.param_groups:
                     pg["lr"] = lr_now
-
-                # Anneal shaping reward linearly to 0
-                shaping_now = max(0.0, 1.0 - global_step / max(1, ppo_cfg.shaping_anneal_steps))
-                vec_env.set_shaping_scale(shaping_now * env_cfg.shaping_scale)
+                vec_env.set_shaping_scale(shaping_now)
 
                 policy.eval()
                 for t in range(ppo_cfg.rollout_steps):
@@ -360,7 +431,7 @@ def train_ppo(
                 metrics = ppo_update(policy, optimizer, buf, ppo_cfg, ent_now, device)
 
                 elapsed = time.perf_counter() - start_time
-                sps = global_step / max(1e-6, elapsed)
+                sps = (global_step - start_step) / max(1e-6, elapsed)
                 fps = sps * env_cfg.frame_skip
                 win_rate = float(np.mean(recent_wins)) if recent_wins else 0.0
                 stock_diff = float(np.mean(recent_stock_diffs)) if recent_stock_diffs else 0.0
@@ -385,8 +456,8 @@ def train_ppo(
                     mlflow.log_metrics(log_dict, step=global_step)
 
                 print(
-                    f"[Update {update}/{num_updates} | Steps {global_step}] "
-                    f"FPS={fps:.0f} | CPU=Lv{curriculum.current_cpu_level} | "
+                    f"[Update {update}/{total_updates} | Steps {global_step}] "
+                    f"FPS={fps:.0f} | LR={lr_now:.2e} | CPU=Lv{curriculum.current_cpu_level} | "
                     f"WinRate={win_rate:.1%} | StockDiff={stock_diff:+.2f} | "
                     f"PG={metrics['pg_loss']:.4f} | V={metrics['v_loss']:.4f} | Ent={metrics['entropy']:.3f}",
                     flush=True,
@@ -396,10 +467,12 @@ def train_ppo(
                     "global_step": global_step,
                     "update": update,
                     "cpu_level": curriculum.current_cpu_level,
+                    "curriculum_state": curriculum.state_dict(),
+                    "optimizer_state_dict": optimizer.state_dict(),
                     "env_config": asdict(env_cfg),
                 }
                 policy.save(str(latest_path), metadata=meta)
-                if update % ppo_cfg.checkpoint_interval_updates == 0 or update == num_updates:
+                if update % ppo_cfg.checkpoint_interval_updates == 0 or update == total_updates:
                     ckpt_path = ckpt_dir / f"ckpt_step_{global_step}.pt"
                     policy.save(str(ckpt_path), metadata=meta)
                     curriculum.register_checkpoint(str(ckpt_path))

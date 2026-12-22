@@ -12,7 +12,12 @@ from melee_rl.config import ModelConfig, PPOConfig
 from melee_rl.env.action_space import ACTION_DIMS, action_to_onehot, apply_action, make_action_space
 from melee_rl.env.observation import continuous_obs_dim, encode_gamestate, make_observation_space
 from melee_rl.model.policy import RecurrentActorCritic
-from melee_rl.train.ppo import CurriculumManager, RecurrentRolloutBuffer, ppo_update
+from melee_rl.train.ppo import (
+    CurriculumManager,
+    RecurrentRolloutBuffer,
+    compute_schedules,
+    ppo_update,
+)
 
 
 def _fake_gamestate() -> SimpleNamespace:
@@ -159,3 +164,61 @@ def test_ppo_update_and_curriculum() -> None:
     assert not cur.record_episode(False)
     assert cur.record_episode(True)  # 3/4 = 75% -> advance to Lv3
     assert cur.current_cpu_level == 3
+
+
+def test_stateful_checkpoint_resume_and_schedules(tmp_path) -> None:
+    cont_dim = continuous_obs_dim(4)
+    m_cfg = ModelConfig(hidden_dim=32)
+    p_cfg = PPOConfig(
+        total_steps=1_000_000,
+        learning_rate=3e-4,
+        lr_end=5e-5,
+        ent_coef_start=0.02,
+        ent_coef_end=0.002,
+        shaping_anneal_steps=500_000,
+        curriculum_levels=[1, 3, 5, 7, 9],
+        curriculum_window=4,
+        curriculum_win_threshold=0.75,
+    )
+    policy = RecurrentActorCritic(cont_dim, ACTION_DIMS, m_cfg)
+    opt = torch.optim.Adam(policy.parameters(), lr=p_cfg.learning_rate)
+
+    # Take one optimizer step so Adam state buffers are populated
+    cont = torch.randn(2, 4, cont_dim)
+    act_ids = torch.zeros(2, 4, 2, dtype=torch.long)
+    targets = torch.zeros(2, 4, 3, dtype=torch.long)
+    loss = policy.bc_loss(cont, act_ids, targets)
+    opt.zero_grad()
+    loss.backward()
+    opt.step()
+
+    cur = CurriculumManager(p_cfg)
+    for _ in range(4):
+        cur.record_episode(True)
+    assert cur.current_cpu_level == 3
+
+    ckpt_file = tmp_path / "latest.pt"
+    policy.save(
+        str(ckpt_file),
+        metadata={
+            "global_step": 500_000,
+            "update": 244,
+            "cpu_level": cur.current_cpu_level,
+            "curriculum_state": cur.state_dict(),
+            "optimizer_state_dict": opt.state_dict(),
+        },
+    )
+
+    loaded_policy, meta = RecurrentActorCritic.load(str(ckpt_file))
+    loaded_opt = torch.optim.Adam(loaded_policy.parameters(), lr=p_cfg.learning_rate)
+    loaded_opt.load_state_dict(meta["optimizer_state_dict"])
+    assert len(loaded_opt.state) == len(opt.state)
+
+    loaded_cur = CurriculumManager(p_cfg)
+    loaded_cur.load_state_dict(meta["curriculum_state"])
+    assert loaded_cur.current_cpu_level == 3
+
+    lr_now, ent_now, shaping_now = compute_schedules(meta["global_step"], p_cfg, 1.0)
+    assert np.isclose(lr_now, 1.75e-4)  # exact midpoint between 3e-4 and 5e-5
+    assert np.isclose(ent_now, 0.011)   # exact midpoint between 0.02 and 0.002
+    assert np.isclose(shaping_now, 0.0) # fully annealed at 500k steps

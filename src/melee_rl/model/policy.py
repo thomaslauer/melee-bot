@@ -8,6 +8,8 @@ replays can be plugged into the exact same backbone later.
 from __future__ import annotations
 
 from dataclasses import asdict
+import os
+from pathlib import Path
 from typing import Tuple
 
 import torch
@@ -216,6 +218,9 @@ class RecurrentActorCritic(nn.Module):
         return loss
 
     def save(self, path: str, metadata: dict | None = None) -> None:
+        target = Path(path)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = target.with_suffix(target.suffix + ".tmp")
         torch.save(
             {
                 "state_dict": self.state_dict(),
@@ -224,8 +229,9 @@ class RecurrentActorCritic(nn.Module):
                 "model_config": asdict(self.config),
                 "metadata": metadata or {},
             },
-            path,
+            tmp_path,
         )
+        os.replace(tmp_path, target)
 
     @classmethod
     def load(
