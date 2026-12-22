@@ -16,6 +16,58 @@ By default, [src/melee_rl/config.py](src/melee_rl/config.py) looks for:
 
 ---
 
+## Mainline Slippi Dolphin Setup (Unbounded FPS)
+
+Standard Slippi Launcher installs **Slippi Ishiiruka (3.7.0)**, which caps each instance at ~60 FPS and does not support `gfx_backend="Null"`. Switching to **Mainline Slippi Dolphin** unlocks `emulation_speed=0.0` (unbounded CPU speed) and `gfx_backend="Null"` (zero GPU rendering), boosting 4-worker throughput from ~205 FPS to **~530+ FPS** on an Apple M3 Pro.
+
+Once placed in `third_party/mainline_dolphin/Slippi_Dolphin.app`, [src/melee_rl/config.py](src/melee_rl/config.py) automatically uses it for training and evaluation, while `scripts/watch.py` (and `eval_elo.py --render`) continue using Slippi 3.7.0 for live 60 FPS viewing.
+
+### Option A: Prebuilt macOS Release (Fastest)
+
+Download and extract the prebuilt macOS DMG from [`project-slippi/dolphin`](https://github.com/project-slippi/dolphin/releases):
+
+```bash
+mkdir -p third_party/mainline_dolphin
+DMG="third_party/Mainline-Slippi-4.0.0-mainline-beta.21-Mac.dmg"
+curl -fL "https://github.com/project-slippi/dolphin/releases/download/v4.0.0-mainline-beta.21/Mainline-Slippi-4.0.0-mainline-beta.21-Mac.dmg" -o "$DMG"
+MOUNT_DIR=$(hdiutil attach -nobrowse "$DMG" | awk -F'\t' '/\/Volumes\// {print $NF; exit}')
+cp -R "$MOUNT_DIR"/Slippi_Dolphin.app third_party/mainline_dolphin/
+hdiutil detach "$MOUNT_DIR" -quiet
+rm -f "$DMG"
+```
+
+### Option B: Build from Source (Native Apple Silicon ARM64 / Linux)
+
+If you want a native ARM64 build (avoiding Rosetta 2) or a custom Linux headless build:
+
+```bash
+# 1. Install build dependencies (macOS)
+brew install cmake ninja qt@6 pkg-config
+
+# 2. Clone project-slippi/dolphin with submodules
+git clone --recursive https://github.com/project-slippi/dolphin.git third_party/dolphin-src
+cd third_party/dolphin-src
+
+# 3. Configure and build (add -DENABLE_QT=OFF on Linux for pure headless dolphin-emu-nogui)
+cmake -B build -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DCMAKE_PREFIX_PATH="$(brew --prefix qt@6)" \
+  -DLINUX_LOCAL_DEV=OFF
+cmake --build build -j"$(sysctl -n hw.ncpu)"
+
+# 4. Copy the built app bundle into the expected path
+mkdir -p ../mainline_dolphin
+cp -R build/Binaries/Dolphin.app ../mainline_dolphin/Slippi_Dolphin.app
+```
+
+Verify Mainline detection and throughput with:
+
+```bash
+uv run python scripts/benchmark_env.py --workers 1,4 --steps 300
+```
+
+---
+
 ## Launch Training
 
 Start a 4-worker Recurrent PPO training run (Fox on Final Destination, automatic CPU curriculum `Lv1 -> Lv3 -> Lv5 -> Lv7 -> Lv9` followed by PFSP self-play):
