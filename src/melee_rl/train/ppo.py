@@ -114,6 +114,7 @@ def ppo_update(
 
     minibatch_size = max(1, total_chunks // cfg.num_minibatches)
     pg_losses, v_losses, entropies, approx_kls = [], [], [], []
+    grad_steps_taken = 0
 
     policy.train()
     for _ in range(cfg.num_epochs):
@@ -156,6 +157,7 @@ def ppo_update(
             loss.backward()
             nn.utils.clip_grad_norm_(policy.parameters(), cfg.max_grad_norm)
             optimizer.step()
+            grad_steps_taken += 1
 
             pg_losses.append(pg_loss.item())
             v_losses.append(v_loss.item())
@@ -166,6 +168,7 @@ def ppo_update(
         "v_loss": float(np.mean(v_losses)),
         "entropy": float(np.mean(entropies)),
         "approx_kl": float(np.mean(approx_kls)),
+        "grad_steps": float(grad_steps_taken),
     }
 
 
@@ -327,6 +330,7 @@ def train_ppo(
     steps_per_update = ppo_cfg.rollout_steps * ppo_cfg.num_workers
     start_step = int(resume_meta.get("global_step", 0))
     start_update = int(resume_meta.get("update", 0))
+    grad_step = int(resume_meta.get("grad_step", start_update * ppo_cfg.num_epochs * ppo_cfg.num_minibatches))
     global_step = start_step
     remaining_steps = max(0, ppo_cfg.total_steps - start_step)
     num_updates = max(1, remaining_steps // steps_per_update) if remaining_steps > 0 else 0
@@ -429,6 +433,7 @@ def train_ppo(
 
                 buf.compute_gae(next_values, next_done, ppo_cfg.gamma, ppo_cfg.gae_lambda)
                 metrics = ppo_update(policy, optimizer, buf, ppo_cfg, ent_now, device)
+                grad_step += int(metrics["grad_steps"])
 
                 elapsed = time.perf_counter() - start_time
                 sps = (global_step - start_step) / max(1e-6, elapsed)
@@ -444,6 +449,8 @@ def train_ppo(
                     "train/approx_kl": metrics["approx_kl"],
                     "train/lr": lr_now,
                     "train/mean_step_reward": mean_reward,
+                    "train/ppo_update": float(update),
+                    "train/grad_step": float(grad_step),
                     "perf/steps_per_sec": sps,
                     "perf/game_fps": fps,
                     "eval/win_rate": win_rate,
@@ -466,6 +473,7 @@ def train_ppo(
                 meta = {
                     "global_step": global_step,
                     "update": update,
+                    "grad_step": grad_step,
                     "cpu_level": curriculum.current_cpu_level,
                     "curriculum_state": curriculum.state_dict(),
                     "optimizer_state_dict": optimizer.state_dict(),
