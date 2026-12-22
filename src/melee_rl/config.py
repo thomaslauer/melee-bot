@@ -86,8 +86,8 @@ class PPOConfig:
     gae_lambda: float = 0.95
     clip_coef: float = 0.2
     vf_coef: float = 0.5
-    ent_coef_start: float = 0.02
-    ent_coef_end: float = 0.003
+    ent_coef_start: float = 0.004
+    ent_coef_end: float = 0.0005
     max_grad_norm: float = 0.5
     shaping_anneal_steps: int = 1_000_000
     device: str = "cpu"
