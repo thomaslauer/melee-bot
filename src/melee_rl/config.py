@@ -70,6 +70,10 @@ class ModelConfig:
     hidden_dim: int = 256
     gru_layers: int = 1
     num_res_blocks: int = 2
+    autoregressive_heads: bool = False
+    ar_embed_dim: int = 16
+    ar_hidden_dim: int = 64
+    neutral_action_bias: float = 0.0
 
 
 @dataclass

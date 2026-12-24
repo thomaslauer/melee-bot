@@ -230,6 +230,115 @@ def test_stateful_checkpoint_resume_and_schedules(tmp_path) -> None:
     assert np.isclose(shaping_now, 0.0) # fully annealed at 500k steps
 
 
+def test_autoregressive_heads_conditioning_ppo_and_checkpoint(tmp_path) -> None:
+    torch.manual_seed(0)
+    cont_dim = continuous_obs_dim(4)
+    m_cfg = ModelConfig(
+        hidden_dim=64,
+        autoregressive_heads=True,
+        ar_embed_dim=16,
+        ar_hidden_dim=32,
+    )
+    policy = RecurrentActorCritic(cont_dim, ACTION_DIMS, m_cfg)
+    policy.eval()
+
+    B, T = 3, 6
+    cont = torch.randn(B, T, cont_dim)
+    act_ids = torch.randint(0, 380, (B, T, 2))
+    h0 = policy.initial_hidden(B)
+    dones = torch.zeros(B, T)
+
+    # 1. Verify true autoregressive conditioning:
+    #    - button logits invariant to main/c actions
+    #    - main_stick logits depend on button
+    #    - c_stick logits depend on both button and main_stick
+    a_base = torch.zeros(B, T, 3, dtype=torch.long)
+    a_diff_btn = a_base.clone()
+    a_diff_btn[..., 2] = 3  # change button
+    a_diff_main = a_base.clone()
+    a_diff_main[..., 0] = 5  # change main_stick
+
+    logits_base, _, _ = policy.forward_sequence(cont, act_ids, h0, dones, actions=a_base)
+    logits_btn, _, _ = policy.forward_sequence(cont, act_ids, h0, dones, actions=a_diff_btn)
+    logits_main, _, _ = policy.forward_sequence(cont, act_ids, h0, dones, actions=a_diff_main)
+
+    assert [lg.shape for lg in logits_base] == [(B, T, 17), (B, T, 5), (B, T, 6)]
+    assert torch.allclose(logits_base[2], logits_btn[2])
+    assert torch.allclose(logits_base[2], logits_main[2])
+    assert not torch.allclose(logits_base[0], logits_btn[0])
+    assert torch.allclose(logits_base[0], logits_main[0])
+    assert not torch.allclose(logits_base[1], logits_btn[1])
+    assert not torch.allclose(logits_base[1], logits_main[1])
+
+    # 2. Verify exact act() <-> evaluate_actions() log-prob match (PPO ratio == 1.0)
+    sampled_actions, act_log_probs, act_vals, _ = policy.act(
+        cont[:, 0], act_ids[:, 0], h0, deterministic=False
+    )
+    eval_log_probs, eval_ent, eval_vals = policy.evaluate_actions(
+        cont[:, :1],
+        act_ids[:, :1],
+        sampled_actions.unsqueeze(1),
+        h0,
+        dones[:, :1],
+    )
+    assert torch.allclose(act_log_probs, eval_log_probs.squeeze(1), atol=1e-5)
+    assert torch.allclose(act_vals, eval_vals.squeeze(1), atol=1e-5)
+    assert torch.all(eval_ent > 0.0)
+
+    # 3. Verify BC loss + full PPO update
+    loss = policy.bc_loss(cont, act_ids, a_diff_btn, h0, dones)
+    assert torch.isfinite(loss)
+    loss.backward()
+
+    p_cfg = PPOConfig(num_workers=2, rollout_steps=16, seq_len=8, num_epochs=2, num_minibatches=2)
+    opt = torch.optim.Adam(policy.parameters(), lr=1e-3)
+    buf = RecurrentRolloutBuffer(16, 2, cont_dim, hidden_dim=64)
+    buf.continuous[:] = np.random.randn(16, 2, cont_dim).astype(np.float32)
+    buf.action_ids[:] = np.random.randint(0, 200, size=(16, 2, 2))
+    for i, d in enumerate(ACTION_DIMS):
+        buf.actions[:, :, i] = np.random.randint(0, d, size=(16, 2))
+    buf.log_probs[:] = -3.0
+    buf.rewards[:] = np.random.randn(16, 2).astype(np.float32) * 0.1
+    buf.compute_gae(np.zeros(2, dtype=np.float32), np.zeros(2, dtype=np.float32), 0.99, 0.95)
+    metrics = ppo_update(policy, opt, buf, p_cfg, ent_coef=0.01, device=torch.device("cpu"))
+    assert all(np.isfinite(v) for v in metrics.values())
+
+    # 4. Save/load round-trip preserves autoregressive_heads=True and exact outputs
+    ckpt_file = tmp_path / "ar_policy.pt"
+    policy.save(str(ckpt_file))
+    loaded, _ = RecurrentActorCritic.load(str(ckpt_file))
+    loaded.eval()
+    assert loaded.autoregressive_heads is True
+    assert loaded.config.autoregressive_heads is True
+    a1, lp1, v1, _ = policy.act(cont[:, 0], act_ids[:, 0], h0, deterministic=True)
+    a2, lp2, v2, _ = loaded.act(cont[:, 0], act_ids[:, 0], h0, deterministic=True)
+    assert torch.equal(a1, a2)
+    assert torch.allclose(lp1, lp2)
+    assert torch.allclose(v1, v2)
+
+    # 5. Legacy checkpoint dict missing new ModelConfig fields still loads cleanly
+    legacy_policy = RecurrentActorCritic(cont_dim, ACTION_DIMS, ModelConfig(hidden_dim=32))
+    legacy_ckpt = tmp_path / "legacy.pt"
+    torch.save(
+        {
+            "state_dict": legacy_policy.state_dict(),
+            "continuous_dim": cont_dim,
+            "action_dims": ACTION_DIMS,
+            "model_config": {
+                "action_vocab_size": 400,
+                "action_embed_dim": 16,
+                "hidden_dim": 32,
+                "gru_layers": 1,
+                "num_res_blocks": 2,
+            },
+            "metadata": {},
+        },
+        legacy_ckpt,
+    )
+    loaded_legacy, _ = RecurrentActorCritic.load(str(legacy_ckpt))
+    assert loaded_legacy.autoregressive_heads is False
+
+
 def test_css_player_readiness_gate() -> None:
     def _p(char, coin, status, lvl, slider=False):
         return SimpleNamespace(
