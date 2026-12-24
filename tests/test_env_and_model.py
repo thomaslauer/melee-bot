@@ -229,6 +229,21 @@ def test_stateful_checkpoint_resume_and_schedules(tmp_path) -> None:
     assert np.isclose(ent_now, 0.011)   # exact midpoint between 0.02 and 0.002
     assert np.isclose(shaping_now, 0.0) # fully annealed at 500k steps
 
+    # Verify reset_schedule / schedule_start_step anneals cleanly over resumed span
+    resumed_cfg = PPOConfig(
+        total_steps=6_000_000,
+        schedule_start_step=2_000_000,
+        learning_rate=8e-5,
+        lr_end=2e-5,
+        ent_coef_start=0.0008,
+        ent_coef_end=0.0002,
+        shaping_anneal_steps=1_000_000,
+    )
+    lr0, ent0, sh0 = compute_schedules(2_000_000, resumed_cfg, 1.0)
+    assert np.isclose(lr0, 8e-5) and np.isclose(ent0, 0.0008) and np.isclose(sh0, 0.0)
+    lr_mid, ent_mid, _ = compute_schedules(4_000_000, resumed_cfg, 1.0)
+    assert np.isclose(lr_mid, 5e-5) and np.isclose(ent_mid, 0.0005)
+
 
 def test_autoregressive_heads_conditioning_ppo_and_checkpoint(tmp_path) -> None:
     torch.manual_seed(0)
@@ -517,3 +532,73 @@ def test_act_with_diagnostics_and_live_hud() -> None:
             assert "Melee RL" in body
     finally:
         server.close()
+
+
+def test_v3_upgrades_neutral_prior_opp_ledge_offstage_ent_and_cpu_gating() -> None:
+    # 1. Opponent ledge distances add +2 continuous features cleanly
+    gs = _fake_gamestate()
+    obs_v1 = encode_gamestate(gs, 1, 2, max_projectiles=4, include_opp_ledge=False)
+    obs_v3 = encode_gamestate(gs, 1, 2, max_projectiles=4, include_opp_ledge=True)
+    assert obs_v1["continuous"].shape == (continuous_obs_dim(4, include_opp_ledge=False),)
+    assert obs_v3["continuous"].shape == (continuous_obs_dim(4, include_opp_ledge=True),)
+    assert obs_v3["continuous"].shape[0] == obs_v1["continuous"].shape[0] + 2
+    assert make_observation_space(4, include_opp_ledge=True).contains(obs_v3)
+
+    # 2. Neutral action bias puts ~45-55% initial prob on button=None and c_stick=Neutral
+    cont_dim = continuous_obs_dim(4, include_opp_ledge=True)
+    for ar in (False, True):
+        model = RecurrentActorCritic(
+            cont_dim,
+            ACTION_DIMS,
+            ModelConfig(hidden_dim=64, autoregressive_heads=ar, neutral_action_bias=1.5),
+        )
+        model.eval()
+        diag = model.act_with_diagnostics(
+            torch.zeros(1, cont_dim), torch.zeros(1, 2, dtype=torch.long), model.initial_hidden(1)
+        )
+        p_c_neutral = float(diag["probs"][1][0, 0].item())
+        p_btn_none = float(diag["probs"][2][0, 0].item())
+        assert 0.40 < p_btn_none < 0.55
+        assert 0.45 < p_c_neutral < 0.60
+
+    # 3. PPO update with offstage_ent_mult and target_kl runs cleanly
+    p_cfg = PPOConfig(
+        num_workers=2,
+        rollout_steps=16,
+        seq_len=8,
+        num_epochs=4,
+        num_minibatches=2,
+        offstage_ent_mult=2.5,
+        target_kl=0.02,
+        curriculum_levels=[1, 3, 5, 7, 9],
+        curriculum_window=4,
+        curriculum_win_threshold=0.75,
+        enable_self_play_after_level=9,
+    )
+    policy = RecurrentActorCritic(
+        cont_dim,
+        ACTION_DIMS,
+        ModelConfig(hidden_dim=64, autoregressive_heads=True, neutral_action_bias=1.5),
+    )
+    opt = torch.optim.Adam(policy.parameters(), lr=1e-3)
+    buf = RecurrentRolloutBuffer(16, 2, cont_dim, hidden_dim=64)
+    buf.continuous[:] = np.random.randn(16, 2, cont_dim).astype(np.float32)
+    buf.continuous[:4, :, 9] = 1.0  # mark first 4 steps offstage
+    for i, d in enumerate(ACTION_DIMS):
+        buf.actions[:, :, i] = np.random.randint(0, d, size=(16, 2))
+    buf.log_probs[:] = -3.0
+    buf.rewards[:] = np.random.randn(16, 2).astype(np.float32) * 0.1
+    buf.compute_gae(np.zeros(2, np.float32), np.zeros(2, np.float32), 0.99, 0.95)
+    metrics = ppo_update(policy, opt, buf, p_cfg, ent_coef=0.004, device=torch.device("cpu"))
+    assert all(np.isfinite(v) for v in metrics.values())
+
+    # 4. Self-play wins do NOT advance CPU curriculum levels; only CPU wins do
+    cur = CurriculumManager(p_cfg)
+    for _ in range(10):
+        assert not cur.record_episode(True, is_cpu_match=False)
+    assert cur.current_cpu_level == 1
+    assert len(cur.win_history) == 0
+    for _ in range(3):
+        assert not cur.record_episode(True, is_cpu_match=True)
+    assert cur.record_episode(True, is_cpu_match=True)
+    assert cur.current_cpu_level == 3

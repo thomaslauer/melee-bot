@@ -76,8 +76,14 @@ def ppo_update(
     cfg: PPOConfig,
     ent_coef: float,
     device: torch.device,
+    critic_only: bool = False,
 ) -> Dict[str, float]:
-    """Perform Recurrent PPO epochs over `(num_chunks, seq_len)` sequences."""
+    """Perform Recurrent PPO epochs over `(num_chunks, seq_len)` sequences.
+
+    When `critic_only=True`, only `policy.critic_head` parameters are updated
+    via value MSE loss while the backbone and actor heads remain frozen
+    (bit-for-bit unchanged).
+    """
     T, N = buf.T, buf.N
     seq_len = min(cfg.seq_len, T)
     assert T % seq_len == 0, f"rollout_steps ({T}) must be divisible by seq_len ({seq_len})"
@@ -116,52 +122,103 @@ def ppo_update(
     pg_losses, v_losses, entropies, approx_kls = [], [], [], []
     grad_steps_taken = 0
 
+    critic_params = list(policy.critic_head.parameters())
+    critic_param_ids = {id(p) for p in critic_params}
+    saved_requires_grad: Dict[nn.Parameter, bool] = {}
+    if critic_only:
+        for p in policy.parameters():
+            if id(p) not in critic_param_ids:
+                saved_requires_grad[p] = p.requires_grad
+                p.requires_grad_(False)
+                p.grad = None
+
     policy.train()
-    for _ in range(cfg.num_epochs):
-        perm = torch.randperm(total_chunks, device=device)
-        for start in range(0, total_chunks, minibatch_size):
-            mb_idx = perm[start : start + minibatch_size]
-            mb_h = b_hiddens[mb_idx].transpose(0, 1).contiguous()  # (L, B, H)
+    try:
+        for _ in range(cfg.num_epochs):
+            perm = torch.randperm(total_chunks, device=device)
+            epoch_kls = []
+            for start in range(0, total_chunks, minibatch_size):
+                mb_idx = perm[start : start + minibatch_size]
+                mb_h = b_hiddens[mb_idx].transpose(0, 1).contiguous()  # (L, B, H)
 
-            new_log_prob, entropy, new_value = policy.evaluate_actions(
-                b_cont[mb_idx],
-                b_act_ids[mb_idx],
-                b_actions[mb_idx],
-                mb_h,
-                b_dones[mb_idx],
-            )
-            log_ratio = new_log_prob - b_log_probs[mb_idx]
-            ratio = log_ratio.exp()
+                new_log_prob, entropy, new_value = policy.evaluate_actions(
+                    b_cont[mb_idx],
+                    b_act_ids[mb_idx],
+                    b_actions[mb_idx],
+                    mb_h,
+                    b_dones[mb_idx],
+                )
+                ent_logged = entropy.mean()
 
-            with torch.no_grad():
-                approx_kl = ((ratio - 1.0) - log_ratio).mean().item()
-                approx_kls.append(approx_kl)
+                if critic_only:
+                    v_loss = 0.5 * ((new_value - b_returns[mb_idx]) ** 2).mean()
 
-            mb_adv = b_adv[mb_idx]
-            pg_loss1 = -mb_adv * ratio
-            pg_loss2 = -mb_adv * torch.clamp(ratio, 1.0 - cfg.clip_coef, 1.0 + cfg.clip_coef)
-            pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+                    optimizer.zero_grad(set_to_none=True)
+                    v_loss.backward()
+                    nn.utils.clip_grad_norm_(critic_params, cfg.max_grad_norm)
+                    optimizer.step()
+                    grad_steps_taken += 1
 
-            # Clipped value loss
-            v_pred_clipped = b_values[mb_idx] + torch.clamp(
-                new_value - b_values[mb_idx], -cfg.clip_coef, cfg.clip_coef
-            )
-            v_loss_unclipped = (new_value - b_returns[mb_idx]) ** 2
-            v_loss_clipped = (v_pred_clipped - b_returns[mb_idx]) ** 2
-            v_loss = 0.5 * torch.max(v_loss_unclipped, v_loss_clipped).mean()
+                    pg_losses.append(0.0)
+                    v_losses.append(v_loss.item())
+                    entropies.append(ent_logged.item())
+                    approx_kls.append(0.0)
+                    continue
 
-            ent_loss = entropy.mean()
-            loss = pg_loss - ent_coef * ent_loss + cfg.vf_coef * v_loss
+                log_ratio = new_log_prob - b_log_probs[mb_idx]
+                ratio = log_ratio.exp()
 
-            optimizer.zero_grad()
-            loss.backward()
-            nn.utils.clip_grad_norm_(policy.parameters(), cfg.max_grad_norm)
-            optimizer.step()
-            grad_steps_taken += 1
+                with torch.no_grad():
+                    approx_kl = ((ratio - 1.0) - log_ratio).mean().item()
+                    approx_kls.append(approx_kl)
+                    epoch_kls.append(approx_kl)
 
-            pg_losses.append(pg_loss.item())
-            v_losses.append(v_loss.item())
-            entropies.append(ent_loss.item())
+                mb_adv = b_adv[mb_idx]
+                pg_loss1 = -mb_adv * ratio
+                pg_loss2 = -mb_adv * torch.clamp(ratio, 1.0 - cfg.clip_coef, 1.0 + cfg.clip_coef)
+                pg_loss = torch.max(pg_loss1, pg_loss2).mean()
+
+                # Clipped value loss
+                v_pred_clipped = b_values[mb_idx] + torch.clamp(
+                    new_value - b_values[mb_idx], -cfg.clip_coef, cfg.clip_coef
+                )
+                v_loss_unclipped = (new_value - b_returns[mb_idx]) ** 2
+                v_loss_clipped = (v_pred_clipped - b_returns[mb_idx]) ** 2
+                v_loss = 0.5 * torch.max(v_loss_unclipped, v_loss_clipped).mean()
+
+                if cfg.offstage_ent_mult != 1.0:
+                    # Feature index 9 of `continuous` is `my_off_stage` (1.0 when offstage).
+                    offstage_mask = b_cont[mb_idx, :, 9] > 0.5
+                    ent_weights = torch.where(
+                        offstage_mask,
+                        torch.full_like(entropy, float(cfg.offstage_ent_mult)),
+                        torch.ones_like(entropy),
+                    )
+                    ent_bonus = (entropy * ent_weights).mean()
+                else:
+                    ent_bonus = entropy.mean()
+                loss = pg_loss - ent_coef * ent_bonus + cfg.vf_coef * v_loss
+
+                optimizer.zero_grad()
+                loss.backward()
+                nn.utils.clip_grad_norm_(policy.parameters(), cfg.max_grad_norm)
+                optimizer.step()
+                grad_steps_taken += 1
+
+                pg_losses.append(pg_loss.item())
+                v_losses.append(v_loss.item())
+                entropies.append(ent_logged.item())
+
+            if (
+                not critic_only
+                and cfg.target_kl is not None
+                and epoch_kls
+                and float(np.mean(epoch_kls)) > 1.5 * cfg.target_kl
+            ):
+                break
+    finally:
+        for p, prev_req in saved_requires_grad.items():
+            p.requires_grad_(prev_req)
 
     return {
         "pg_loss": float(np.mean(pg_losses)),
@@ -181,13 +238,17 @@ class CurriculumManager:
         self.win_history: Deque[float] = deque(maxlen=cfg.curriculum_window)
         self.checkpoints: List[str] = []
         self.self_play_active = False
+        if cfg.start_cpu_level is not None:
+            self.restore_cpu_level(int(cfg.start_cpu_level))
 
     @property
     def current_cpu_level(self) -> int:
         return self.cfg.curriculum_levels[self.level_idx]
 
-    def record_episode(self, won: bool) -> bool:
-        """Record a completed episode. Returns True if CPU level advanced."""
+    def record_episode(self, won: bool, is_cpu_match: bool = True) -> bool:
+        """Record a completed episode. Only CPU matches advance CPU curriculum levels."""
+        if not is_cpu_match:
+            return False
         self.win_history.append(1.0 if won else 0.0)
         if (
             len(self.win_history) >= self.cfg.curriculum_window
@@ -227,15 +288,15 @@ class CurriculumManager:
         self.self_play_active = bool(state.get("self_play_active", False))
 
     def restore_cpu_level(self, cpu_level: int) -> None:
-        """Fallback restoration for older checkpoints storing only `cpu_level`."""
+        """Set curriculum to the first level >= `cpu_level` and reset win history."""
         for idx, lvl in enumerate(self.cfg.curriculum_levels):
             if lvl >= cpu_level:
                 self.level_idx = idx
                 break
         else:
             self.level_idx = len(self.cfg.curriculum_levels) - 1
-        if self.current_cpu_level >= self.cfg.enable_self_play_after_level:
-            self.self_play_active = True
+        self.win_history.clear()
+        self.self_play_active = self.current_cpu_level >= self.cfg.enable_self_play_after_level
 
     def sample_opponent_spec(self) -> dict:
         if (
@@ -243,10 +304,12 @@ class CurriculumManager:
             and self.checkpoints
             and random.random() < self.cfg.self_play_ratio
         ):
-            # PFSP-style bias toward more recent checkpoints
-            weights = np.linspace(0.5, 2.0, len(self.checkpoints))
+            # Sample from the recent half of the checkpoint pool (min 10) to avoid farming ancient Lv1 ckpts
+            pool_size = max(min(10, len(self.checkpoints)), len(self.checkpoints) // 2)
+            pool = self.checkpoints[-pool_size:]
+            weights = np.linspace(0.5, 2.0, len(pool))
             weights /= weights.sum()
-            chosen = str(np.random.choice(self.checkpoints, p=weights))
+            chosen = str(np.random.choice(pool, p=weights))
             return {"kind": "checkpoint", "path": chosen}
         return {"kind": "cpu", "level": self.current_cpu_level}
 
@@ -255,7 +318,8 @@ def compute_schedules(
     global_step: int, ppo_cfg: PPOConfig, base_shaping_scale: float
 ) -> Tuple[float, float, float]:
     """Return `(lr_now, ent_now, shaping_now)` as a continuous function of `global_step`."""
-    frac = min(1.0, max(0.0, global_step / max(1, ppo_cfg.total_steps)))
+    span = max(1, ppo_cfg.total_steps - ppo_cfg.schedule_start_step)
+    frac = min(1.0, max(0.0, (global_step - ppo_cfg.schedule_start_step) / span))
     lr_now = ppo_cfg.learning_rate + frac * (ppo_cfg.lr_end - ppo_cfg.learning_rate)
     ent_now = ppo_cfg.ent_coef_start + frac * (ppo_cfg.ent_coef_end - ppo_cfg.ent_coef_start)
     shaping_frac = max(0.0, 1.0 - global_step / max(1, ppo_cfg.shaping_anneal_steps))
@@ -288,12 +352,20 @@ def train_ppo(
         mlflow_ctx = mlflow.start_run(run_name=ppo_cfg.mlflow_run_name or save_dir.name)
 
     device = torch.device(ppo_cfg.device)
-    cont_dim = continuous_obs_dim(env_cfg.max_projectiles)
 
     resume_meta: dict = {}
     if resume_from:
         policy, resume_meta = RecurrentActorCritic.load(resume_from, device=device)
+        model_cfg = policy.config
+        env_cfg.include_opp_ledge = (
+            policy.continuous_dim
+            == continuous_obs_dim(env_cfg.max_projectiles, include_opp_ledge=True)
+        )
+        cont_dim = policy.continuous_dim
     else:
+        cont_dim = continuous_obs_dim(
+            env_cfg.max_projectiles, include_opp_ledge=env_cfg.include_opp_ledge
+        )
         policy = RecurrentActorCritic(
             continuous_dim=cont_dim, action_dims=ACTION_DIMS, config=model_cfg
         ).to(device)
@@ -301,12 +373,22 @@ def train_ppo(
     optimizer = torch.optim.Adam(policy.parameters(), lr=ppo_cfg.learning_rate, eps=1e-5)
     if "optimizer_state_dict" in resume_meta:
         optimizer.load_state_dict(resume_meta["optimizer_state_dict"])
+    critic_optimizer = (
+        torch.optim.Adam(
+            policy.critic_head.parameters(), lr=ppo_cfg.learning_rate, eps=1e-5
+        )
+        if ppo_cfg.critic_warmup_updates > 0
+        else None
+    )
 
     curriculum = CurriculumManager(ppo_cfg)
     if "curriculum_state" in resume_meta:
         curriculum.load_state_dict(resume_meta["curriculum_state"])
     elif "cpu_level" in resume_meta:
         curriculum.restore_cpu_level(int(resume_meta["cpu_level"]))
+    if ppo_cfg.start_cpu_level is not None:
+        curriculum.restore_cpu_level(int(ppo_cfg.start_cpu_level))
+        curriculum.win_history.clear()
     # Also pick up any existing checkpoints in save_dir/checkpoints/
     for existing_ckpt in sorted(ckpt_dir.glob("ckpt_step_*.pt")):
         curriculum.register_checkpoint(str(existing_ckpt))
@@ -329,6 +411,8 @@ def train_ppo(
 
     steps_per_update = ppo_cfg.rollout_steps * ppo_cfg.num_workers
     start_step = int(resume_meta.get("global_step", 0))
+    if resume_from and ppo_cfg.reset_schedule:
+        ppo_cfg.schedule_start_step = start_step
     start_update = int(resume_meta.get("update", 0))
     grad_step = int(resume_meta.get("grad_step", start_update * ppo_cfg.num_epochs * ppo_cfg.num_minibatches))
     global_step = start_step
@@ -345,6 +429,7 @@ def train_ppo(
             f"Resumed from {resume_from} at step={global_step} (update={start_update}) | "
             f"LR={lr_init:.2e} | Ent={ent_init:.4f} | Shaping={shaping_init:.3f} | "
             f"CPU=Lv{curriculum.current_cpu_level} | "
+            f"CriticWarmup={ppo_cfg.critic_warmup_updates} | "
             f"OptimizerRestored={'optimizer_state_dict' in resume_meta}",
             flush=True,
         )
@@ -371,13 +456,22 @@ def train_ppo(
 
             recent_wins: Deque[float] = deque(maxlen=50)
             recent_stock_diffs: Deque[float] = deque(maxlen=50)
+            worker_is_cpu: List[bool] = [True] * ppo_cfg.num_workers
             start_time = time.perf_counter()
 
-            for update in range(start_update + 1, total_updates + 1):
+            for updates_this_run, update in enumerate(
+                range(start_update + 1, total_updates + 1), start=1
+            ):
+                is_critic_warmup = updates_this_run <= ppo_cfg.critic_warmup_updates
                 lr_now, ent_now, shaping_now = compute_schedules(
                     global_step, ppo_cfg, env_cfg.shaping_scale
                 )
-                for pg in optimizer.param_groups:
+                active_optimizer = (
+                    critic_optimizer
+                    if (is_critic_warmup and critic_optimizer is not None)
+                    else optimizer
+                )
+                for pg in active_optimizer.param_groups:
                     pg["lr"] = lr_now
                 vec_env.set_shaping_scale(shaping_now)
 
@@ -411,11 +505,16 @@ def train_ppo(
                             ep = info["episode"]
                             recent_wins.append(1.0 if ep["won"] else 0.0)
                             recent_stock_diffs.append(float(ep["stock_diff"]))
-                            advanced = curriculum.record_episode(ep["won"])
+                            advanced = curriculum.record_episode(
+                                ep["won"], is_cpu_match=worker_is_cpu[w_idx]
+                            )
                             if advanced:
                                 vec_env.set_all_cpu_level(curriculum.current_cpu_level)
+                                worker_is_cpu = [True] * ppo_cfg.num_workers
                             elif curriculum.self_play_active:
-                                vec_env.set_opponent(w_idx, curriculum.sample_opponent_spec())
+                                spec = curriculum.sample_opponent_spec()
+                                vec_env.set_opponent(w_idx, spec)
+                                worker_is_cpu[w_idx] = spec["kind"] == "cpu"
 
                     obs = next_obs
                     next_done = dones
@@ -432,7 +531,15 @@ def train_ppo(
                     next_values = next_values_t.cpu().numpy()
 
                 buf.compute_gae(next_values, next_done, ppo_cfg.gamma, ppo_cfg.gae_lambda)
-                metrics = ppo_update(policy, optimizer, buf, ppo_cfg, ent_now, device)
+                metrics = ppo_update(
+                    policy,
+                    active_optimizer,
+                    buf,
+                    ppo_cfg,
+                    ent_now,
+                    device,
+                    critic_only=is_critic_warmup,
+                )
                 grad_step += int(metrics["grad_steps"])
 
                 elapsed = time.perf_counter() - start_time
@@ -451,6 +558,7 @@ def train_ppo(
                     "train/mean_step_reward": mean_reward,
                     "train/ppo_update": float(update),
                     "train/grad_step": float(grad_step),
+                    "train/critic_warmup": float(is_critic_warmup),
                     "perf/steps_per_sec": sps,
                     "perf/game_fps": fps,
                     "eval/win_rate": win_rate,
@@ -462,8 +570,13 @@ def train_ppo(
                 if ppo_cfg.enable_mlflow:
                     mlflow.log_metrics(log_dict, step=global_step)
 
+                warmup_tag = (
+                    f" [CRITIC WARMUP {updates_this_run}/{ppo_cfg.critic_warmup_updates}]"
+                    if is_critic_warmup
+                    else ""
+                )
                 print(
-                    f"[Update {update}/{total_updates} | Steps {global_step}] "
+                    f"[Update {update}/{total_updates} | Steps {global_step}]{warmup_tag} "
                     f"FPS={fps:.0f} | LR={lr_now:.2e} | CPU=Lv{curriculum.current_cpu_level} | "
                     f"WinRate={win_rate:.1%} | StockDiff={stock_diff:+.2f} | "
                     f"PG={metrics['pg_loss']:.4f} | V={metrics['v_loss']:.4f} | Ent={metrics['entropy']:.3f}",

@@ -94,12 +94,18 @@ class PPOConfig:
     vf_coef: float = 0.5
     ent_coef_start: float = 0.004
     ent_coef_end: float = 0.0005
+    offstage_ent_mult: float = 1.0
+    target_kl: float | None = None
+    schedule_start_step: int = 0
+    reset_schedule: bool = False
+    critic_warmup_updates: int = 0
     max_grad_norm: float = 0.5
     shaping_anneal_steps: int = 1_000_000
     device: str = "cpu"
     seed: int = 42
     # Curriculum & self-play
     curriculum_levels: list[int] = field(default_factory=lambda: [1, 3, 5, 7, 9])
+    start_cpu_level: int | None = None
     curriculum_win_threshold: float = 0.70
     curriculum_window: int = 20
     enable_self_play_after_level: int = 7
