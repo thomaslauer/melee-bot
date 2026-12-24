@@ -16,12 +16,12 @@ app = typer.Typer(add_completion=False)
 def main(
     workers: int = typer.Option(4, help="Number of parallel Slippi Dolphin workers."),
     total_steps: int = typer.Option(2_000_000, help="Total environment decision steps."),
-    rollout_steps: int = typer.Option(512, help="Rollout length per worker per PPO update."),
-    seq_len: int = typer.Option(64, help="Truncated BPTT sequence length."),
+    rollout_steps: int = typer.Option(1024, help="Rollout length per worker per PPO update."),
+    seq_len: int = typer.Option(128, help="Truncated BPTT sequence length."),
     character: str = typer.Option("FOX", help="Agent character."),
     opponent_character: str = typer.Option("FOX", help="Opponent character."),
     stage: str = typer.Option("FINAL_DESTINATION", help="Stage name."),
-    frame_skip: int = typer.Option(2, help="Frames per RL decision step (2 = 30Hz, 1 = 60Hz)."),
+    frame_skip: int = typer.Option(1, help="Frames per RL decision step (1 = 60Hz, 2 = 30Hz)."),
     autoregressive_heads: bool = typer.Option(
         False,
         help="Use autoregressive actor heads (button -> main_stick -> c_stick).",

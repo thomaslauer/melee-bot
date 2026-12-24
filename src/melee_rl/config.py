@@ -45,8 +45,8 @@ class EnvConfig:
     opponent_character: str = "FOX"
     stage: str = "FINAL_DESTINATION"
     cpu_level: int = 1
-    frame_skip: int = 2
-    max_episode_steps: int = 14400  # 8 minutes at 30 Hz (frame_skip=2)
+    frame_skip: int = 1
+    max_episode_steps: int = 28800  # 8 minutes at 60 Hz (frame_skip=1)
     # Reward weights
     stock_reward: float = 1.0
     damage_reward_scale: float = 0.004
@@ -82,13 +82,13 @@ class PPOConfig:
 
     num_workers: int = 4
     total_steps: int = 2_000_000
-    rollout_steps: int = 512  # steps per worker per update
-    seq_len: int = 64  # truncated BPTT chunk length
+    rollout_steps: int = 1024  # steps per worker per update (~17s/worker at 60 Hz)
+    seq_len: int = 128  # truncated BPTT chunk length (~2.1s at 60 Hz)
     num_epochs: int = 4
     num_minibatches: int = 4
     learning_rate: float = 3e-4
     lr_end: float = 5e-5
-    gamma: float = 0.995
+    gamma: float = 0.9975  # ~6.7s horizon at 60 Hz
     gae_lambda: float = 0.95
     clip_coef: float = 0.2
     vf_coef: float = 0.5

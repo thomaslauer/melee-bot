@@ -37,7 +37,7 @@ def main(
     character: str = typer.Option("FOX", help="Agent character."),
     opponent_character: str = typer.Option("FOX", help="Opponent character."),
     stage: str = typer.Option("FINAL_DESTINATION", help="Stage name."),
-    frame_skip: int = typer.Option(2, help="Frames per decision step (must match training)."),
+    frame_skip: int = typer.Option(1, help="Frames per decision step (1 = 60Hz, 2 = 30Hz for legacy checkpoints)."),
     deterministic: bool = typer.Option(False, help="Use argmax actions instead of sampling."),
     hud: bool = typer.Option(
         False,
