@@ -10,6 +10,12 @@ import torch
 
 from melee_rl.config import ModelConfig, PPOConfig
 from melee_rl.env.action_space import ACTION_DIMS, action_to_onehot, apply_action, make_action_space
+from melee_rl.env.melee_env import (
+    MeleeEnv,
+    _css_cpu_slider_x,
+    _is_css_player_ready,
+    _needs_custom_slider_grab,
+)
 from melee_rl.env.observation import continuous_obs_dim, encode_gamestate, make_observation_space
 from melee_rl.model.policy import RecurrentActorCritic
 from melee_rl.train.ppo import (
@@ -222,3 +228,111 @@ def test_stateful_checkpoint_resume_and_schedules(tmp_path) -> None:
     assert np.isclose(lr_now, 1.75e-4)  # exact midpoint between 3e-4 and 5e-5
     assert np.isclose(ent_now, 0.011)   # exact midpoint between 0.02 and 0.002
     assert np.isclose(shaping_now, 0.0) # fully annealed at 500k steps
+
+
+def test_css_player_readiness_gate() -> None:
+    def _p(char, coin, status, lvl, slider=False):
+        return SimpleNamespace(
+            character=char,
+            coin_down=coin,
+            controller_status=status,
+            cpu_level=lvl,
+            is_holding_cpu_slider=slider,
+        )
+
+    cpu = melee.ControllerStatus.CONTROLLER_CPU
+    hmn = melee.ControllerStatus.CONTROLLER_HUMAN
+
+    # Must NOT be ready while still HUMAN or at wrong CPU level or dragging slider
+    assert not _is_css_player_ready(_p(melee.Character.FOX, True, hmn, 0), melee.Character.FOX, 3)
+    assert not _is_css_player_ready(_p(melee.Character.FOX, True, cpu, 1), melee.Character.FOX, 3)
+    assert not _is_css_player_ready(
+        _p(melee.Character.FOX, True, cpu, 3, slider=True), melee.Character.FOX, 3
+    )
+    assert not _is_css_player_ready(_p(melee.Character.FOX, False, cpu, 3), melee.Character.FOX, 3)
+    assert _is_css_player_ready(_p(melee.Character.FOX, True, cpu, 3), melee.Character.FOX, 3)
+
+    # Self-play (target_cpu_level=0) requires HUMAN
+    assert not _is_css_player_ready(_p(melee.Character.FOX, True, cpu, 1), melee.Character.FOX, 0)
+    assert _is_css_player_ready(_p(melee.Character.FOX, True, hmn, 0), melee.Character.FOX, 0)
+
+    # Custom slider grab triggers only when changing from a non-Lv1 CPU level
+    assert not _needs_custom_slider_grab(_p(melee.Character.FOX, True, cpu, 1), melee.Character.FOX, 5)
+    assert _needs_custom_slider_grab(_p(melee.Character.FOX, True, cpu, 3), melee.Character.FOX, 5)
+    assert not _needs_custom_slider_grab(
+        _p(melee.Character.FOX, True, cpu, 3, slider=True), melee.Character.FOX, 5
+    )
+    assert not _needs_custom_slider_grab(_p(melee.Character.FOX, True, cpu, 5), melee.Character.FOX, 5)
+    assert _css_cpu_slider_x(2, 1) < _css_cpu_slider_x(2, 3) < _css_cpu_slider_x(2, 9)
+
+
+def test_forced_recovery_bonus_is_unhackable() -> None:
+    from melee_rl.config import EnvConfig
+
+    env = MeleeEnv(env_config=EnvConfig(recovery_bonus=0.20, shaping_scale=0.0))
+    env._prev_my_stocks = 4
+    env._prev_opp_stocks = 4
+    env._prev_my_percent = 0.0
+    env._prev_opp_percent = 0.0
+
+    def _mk_state(frame, x, y, off_stage, on_ground, pct, stock, action, hitstun=0):
+        p1 = SimpleNamespace(
+            position=SimpleNamespace(x=x, y=y),
+            off_stage=off_stage,
+            on_ground=on_ground,
+            percent=pct,
+            stock=stock,
+            action=action,
+            hitstun_frames_left=hitstun,
+        )
+        p2 = SimpleNamespace(
+            position=SimpleNamespace(x=0.0, y=0.0),
+            off_stage=False,
+            on_ground=True,
+            percent=0.0,
+            stock=4,
+            action=melee.Action.STANDING,
+            hitstun_frames_left=0,
+        )
+        return SimpleNamespace(
+            frame=frame, stage=melee.Stage.FINAL_DESTINATION, players={1: p1, 2: p2}
+        )
+
+    # 1. Voluntary jump offstage + ledge grab -> NO bonus (un-farmable)
+    gs = _mk_state(100, 95.0, -5.0, True, False, 0.0, 4, melee.Action.FALLING, hitstun=0)
+    assert env._compute_frame_reward(gs, gs.players[1], gs.players[2]) == 0.0
+    assert not env._needs_recovery
+    gs = _mk_state(105, 85.5, -2.0, True, False, 0.0, 4, melee.Action.EDGE_CATCHING, hitstun=0)
+    assert env._compute_frame_reward(gs, gs.players[1], gs.players[2]) == 0.0
+
+    # 2. Knocked offstage by opponent -> grabs ledge -> pays +0.20 ONCE
+    gs = _mk_state(200, 95.0, 10.0, True, False, 15.0, 4, melee.Action.TUMBLING, hitstun=20)
+    r_hit = env._compute_frame_reward(gs, gs.players[1], gs.players[2])
+    assert r_hit < 0.0  # took 15% damage
+    assert env._needs_recovery
+    gs = _mk_state(230, 85.5, -2.0, True, False, 15.0, 4, melee.Action.EDGE_CATCHING, hitstun=0)
+    assert np.isclose(env._compute_frame_reward(gs, gs.players[1], gs.players[2]), 0.20)
+    assert not env._needs_recovery
+
+    # Immediately dropping off ledge and re-grabbing does NOT pay again
+    gs = _mk_state(235, 90.0, -5.0, True, False, 15.0, 4, melee.Action.FALLING, hitstun=0)
+    assert env._compute_frame_reward(gs, gs.players[1], gs.players[2]) == 0.0
+    gs = _mk_state(240, 85.5, -2.0, True, False, 15.0, 4, melee.Action.EDGE_CATCHING, hitstun=0)
+    assert env._compute_frame_reward(gs, gs.players[1], gs.players[2]) == 0.0
+
+    # 3. Knocked offstage and lands directly onstage (skipping ledge) -> pays +0.20
+    gs = _mk_state(300, 100.0, 5.0, True, False, 30.0, 4, melee.Action.TUMBLING, hitstun=15)
+    env._compute_frame_reward(gs, gs.players[1], gs.players[2])
+    assert env._needs_recovery
+    gs = _mk_state(340, 50.0, 0.0, False, True, 30.0, 4, melee.Action.LANDING, hitstun=0)
+    assert np.isclose(env._compute_frame_reward(gs, gs.players[1], gs.players[2]), 0.20)
+    assert not env._needs_recovery
+
+    # 4. Knocked offstage and dies -> disarms with NO bonus
+    gs = _mk_state(400, 105.0, -20.0, True, False, 45.0, 4, melee.Action.TUMBLING, hitstun=10)
+    env._compute_frame_reward(gs, gs.players[1], gs.players[2])
+    assert env._needs_recovery
+    gs = _mk_state(440, 105.0, -140.0, True, False, 45.0, 3, melee.Action.DEAD_DOWN, hitstun=0)
+    r_die = env._compute_frame_reward(gs, gs.players[1], gs.players[2])
+    assert np.isclose(r_die, -1.0)
+    assert not env._needs_recovery

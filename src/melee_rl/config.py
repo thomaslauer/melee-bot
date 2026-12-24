@@ -51,12 +51,14 @@ class EnvConfig:
     stock_reward: float = 1.0
     damage_reward_scale: float = 0.004
     win_bonus: float = 0.5
+    recovery_bonus: float = 0.20  # persistent one-time bonus for recovering after being hit offstage
     shaping_scale: float = 1.0  # annealed to 0.0 over training
     recovery_shaping: float = 0.002
     engagement_penalty: float = 0.0002
     engagement_distance: float = 80.0
     # Projectile observation slots
     max_projectiles: int = 4
+    include_opp_ledge: bool = False
 
 
 @dataclass

@@ -12,25 +12,29 @@ from melee_rl.env.action_space import ACTION_ONEHOT_DIM, action_to_onehot
 
 # Per-player continuous features (20 floats)
 PLAYER_FEAT_DIM = 20
-# Relative & stage features (7 floats)
+# Relative & stage features (7 base floats, +2 when include_opp_ledge=True)
 CONTEXT_FEAT_DIM = 7
+OPP_LEDGE_FEAT_DIM = 2
 # Per-projectile features (5 floats: rel_x, rel_y, vx, vy, is_mine)
 PROJ_FEAT_DIM = 5
 
 
-def continuous_obs_dim(max_projectiles: int = 4) -> int:
+def continuous_obs_dim(max_projectiles: int = 4, include_opp_ledge: bool = False) -> int:
+    ctx_dim = CONTEXT_FEAT_DIM + (OPP_LEDGE_FEAT_DIM if include_opp_ledge else 0)
     return (
         2 * PLAYER_FEAT_DIM
-        + CONTEXT_FEAT_DIM
+        + ctx_dim
         + max_projectiles * PROJ_FEAT_DIM
         + ACTION_ONEHOT_DIM
     )
 
 
 def make_observation_space(
-    max_projectiles: int = 4, action_vocab_size: int = 400
+    max_projectiles: int = 4,
+    action_vocab_size: int = 400,
+    include_opp_ledge: bool = False,
 ) -> gym.spaces.Dict:
-    cont_dim = continuous_obs_dim(max_projectiles)
+    cont_dim = continuous_obs_dim(max_projectiles, include_opp_ledge=include_opp_ledge)
     return gym.spaces.Dict(
         {
             "continuous": gym.spaces.Box(
@@ -88,9 +92,10 @@ def encode_gamestate(
     prev_action: Sequence[int] = (0, 0, 0),
     max_projectiles: int = 4,
     action_vocab_size: int = 400,
+    include_opp_ledge: bool = False,
 ) -> Dict[str, np.ndarray]:
     """Build canonical egocentric observation dict for `my_port` vs `opp_port`."""
-    cont_dim = continuous_obs_dim(max_projectiles)
+    cont_dim = continuous_obs_dim(max_projectiles, include_opp_ledge=include_opp_ledge)
     if gamestate is None or not gamestate.players:
         return {
             "continuous": np.zeros(cont_dim, dtype=np.float32),
@@ -117,18 +122,25 @@ def encode_gamestate(
     stage_val = float(gamestate.stage.value) / 32.0 if hasattr(gamestate.stage, "value") else 0.0
     frame_norm = np.clip(float(gamestate.frame) / 28800.0, 0.0, 2.0)
 
-    context = np.array(
-        [
-            np.clip(dx, -4.0, 4.0),
-            np.clip(dy, -4.0, 4.0),
-            np.clip(dist, 0.0, 5.0),
-            np.clip(dist_left_ledge, -3.0, 3.0),
-            np.clip(dist_right_ledge, -3.0, 3.0),
-            stage_val,
-            frame_norm,
-        ],
-        dtype=np.float32,
-    )
+    context_vals = [
+        np.clip(dx, -4.0, 4.0),
+        np.clip(dy, -4.0, 4.0),
+        np.clip(dist, 0.0, 5.0),
+        np.clip(dist_left_ledge, -3.0, 3.0),
+        np.clip(dist_right_ledge, -3.0, 3.0),
+        stage_val,
+        frame_norm,
+    ]
+    if include_opp_ledge:
+        opp_dist_left_ledge = (opp_x + edge_pos) / 100.0
+        opp_dist_right_ledge = (edge_pos - opp_x) / 100.0
+        context_vals.extend(
+            [
+                np.clip(opp_dist_left_ledge, -3.0, 3.0),
+                np.clip(opp_dist_right_ledge, -3.0, 3.0),
+            ]
+        )
+    context = np.array(context_vals, dtype=np.float32)
 
     proj_feats = np.zeros(max_projectiles * PROJ_FEAT_DIM, dtype=np.float32)
     projectiles = getattr(gamestate, "projectiles", None) or []

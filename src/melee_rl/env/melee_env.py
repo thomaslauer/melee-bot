@@ -23,6 +23,104 @@ def _resolve_enum(enum_cls: Any, name: str) -> Any:
     raise ValueError(f"Unknown {enum_cls.__name__} value: {name}")
 
 
+def _is_css_player_ready(
+    player: melee.PlayerState | None,
+    target_character: melee.Character,
+    target_cpu_level: int,
+) -> bool:
+    """Return True iff `player` on CSS has the right character, coin, controller type, and CPU level."""
+    if player is None:
+        return False
+    if player.character != target_character or not bool(player.coin_down):
+        return False
+    if target_cpu_level > 0:
+        return (
+            player.controller_status == melee.ControllerStatus.CONTROLLER_CPU
+            and int(player.cpu_level) == int(target_cpu_level)
+            and not bool(player.is_holding_cpu_slider)
+        )
+    return player.controller_status == melee.ControllerStatus.CONTROLLER_HUMAN
+
+
+def _css_cpu_slider_x(port: int, current_cpu_level: int) -> float:
+    """Return the Melee CSS x-coordinate of the CPU level slider knob for `port` and level 1..9."""
+    clamped = max(1, min(9, int(current_cpu_level)))
+    return -30.9 + (15.4 * (port - 1)) + (1.20 * (clamped - 1))
+
+
+def _grab_css_cpu_slider(
+    gs: melee.GameState,
+    controller: melee.Controller,
+    player: melee.PlayerState,
+) -> None:
+    """Move cursor to the CPU slider knob's *current* level position and tap A to pick it up.
+
+    Works around `libmelee.MenuHelper.choose_character` hardcoding the Lv1 slider x-position,
+    which misses the knob when changing CPU levels in-session (e.g., Lv3 -> Lv5 -> Lv7 -> Lv9).
+    """
+    target_y = -15.12
+    target_x = _css_cpu_slider_x(controller.port, int(player.cpu_level))
+    wiggleroom = 0.8
+    cx, cy = float(player.cursor.x), float(player.cursor.y)
+    controller.release_button(melee.Button.BUTTON_A)
+    if cy < target_y - wiggleroom:
+        controller.tilt_analog(melee.Button.BUTTON_MAIN, 0.5, 0.8)
+    elif cy > target_y + wiggleroom:
+        controller.tilt_analog(melee.Button.BUTTON_MAIN, 0.5, 0.2)
+    elif cx < target_x - wiggleroom:
+        controller.tilt_analog(melee.Button.BUTTON_MAIN, 0.8, 0.5)
+    elif cx > target_x + wiggleroom:
+        controller.tilt_analog(melee.Button.BUTTON_MAIN, 0.2, 0.5)
+    elif gs.frame % 2 == 0:
+        controller.tilt_analog(melee.Button.BUTTON_MAIN, 0.5, 0.5)
+        controller.press_button(melee.Button.BUTTON_A)
+    else:
+        controller.release_all()
+
+
+def _needs_custom_slider_grab(
+    player: melee.PlayerState | None,
+    target_character: melee.Character,
+    target_cpu_level: int,
+) -> bool:
+    """True when a CPU slot needs its slider grabbed from a non-Lv1 knob position."""
+    if player is None or target_cpu_level <= 0:
+        return False
+    return (
+        player.character == target_character
+        and player.controller_status == melee.ControllerStatus.CONTROLLER_CPU
+        and not bool(player.is_holding_cpu_slider)
+        and int(player.cpu_level) != int(target_cpu_level)
+        and int(player.cpu_level) > 1
+    )
+
+
+def _click_css_controller_toggle(
+    gs: melee.GameState,
+    controller: melee.Controller,
+    player: melee.PlayerState,
+) -> None:
+    """Move cursor to the port's HMN/CPU toggle banner and tap A (for CPU -> HMN switching)."""
+    target_y = -2.2
+    target_x = -32.2 + (15.82 * (controller.port - 1))
+    wiggleroom = 1.0
+    cx, cy = float(player.cursor.x), float(player.cursor.y)
+    controller.release_button(melee.Button.BUTTON_A)
+    if cy < target_y - wiggleroom:
+        controller.tilt_analog(melee.Button.BUTTON_MAIN, 0.5, 1.0)
+    elif cy > target_y + wiggleroom:
+        controller.tilt_analog(melee.Button.BUTTON_MAIN, 0.5, 0.0)
+    elif cx < target_x - wiggleroom:
+        controller.tilt_analog(melee.Button.BUTTON_MAIN, 1.0, 0.5)
+    elif cx > target_x + wiggleroom:
+        controller.tilt_analog(melee.Button.BUTTON_MAIN, 0.0, 0.5)
+    elif gs.frame % 2 == 0:
+        controller.tilt_analog(melee.Button.BUTTON_MAIN, 0.5, 0.5)
+        controller.press_button(melee.Button.BUTTON_A)
+    else:
+        controller.release_all()
+
+
 class MeleeEnv(gym.Env):
     """Super Smash Bros. Melee Gymnasium environment powered by Slippi Dolphin.
 
@@ -58,7 +156,8 @@ class MeleeEnv(gym.Env):
 
         self.action_space = make_action_space()
         self.observation_space = make_observation_space(
-            max_projectiles=self.env_config.max_projectiles
+            max_projectiles=self.env_config.max_projectiles,
+            include_opp_ledge=self.env_config.include_opp_ledge,
         )
 
         self.console: Optional[melee.Console] = None
@@ -78,6 +177,8 @@ class MeleeEnv(gym.Env):
         self._total_dmg_dealt = 0.0
         self._total_dmg_taken = 0.0
         self._shaping_scale = self.env_config.shaping_scale
+        self._needs_recovery = False
+        self._last_hit_frame = -10_000
 
     def set_cpu_level(self, level: int) -> None:
         self.env_config.cpu_level = int(level)
@@ -142,7 +243,12 @@ class MeleeEnv(gym.Env):
                 if p1 is not None and p2 is not None and p1.stock > 0 and p2.stock > 0:
                     return gs
             else:
-                # Navigate P1 (with autostart) and P2 (CPU or 2nd human for self-play)
+                # Gate P1 autostart on CSS until P2 has finished selecting character,
+                # switching HMN/CPU, and setting the exact requested CPU level.
+                p2_css = gs.players.get(self.p2_port)
+                p2_ready = _is_css_player_ready(p2_css, self.opp_character, opp_cpu_level)
+                p1_autostart = (gs.menu_state != melee.Menu.CHARACTER_SELECT) or p2_ready
+
                 self.menu_helper.menu_helper_simple(
                     gs,
                     self.controller_p1,
@@ -150,17 +256,31 @@ class MeleeEnv(gym.Env):
                     self.stage,
                     cpu_level=0,
                     costume=0,
-                    autostart=True,
+                    autostart=p1_autostart,
                 )
-                self.menu_helper.menu_helper_simple(
-                    gs,
-                    self.controller_p2,
-                    self.opp_character,
-                    self.stage,
-                    cpu_level=opp_cpu_level,
-                    costume=1,
-                    autostart=False,
-                )
+                if (
+                    gs.menu_state == melee.Menu.CHARACTER_SELECT
+                    and is_self_play
+                    and p2_css is not None
+                    and p2_css.controller_status != melee.ControllerStatus.CONTROLLER_HUMAN
+                ):
+                    _click_css_controller_toggle(gs, self.controller_p2, p2_css)
+                elif (
+                    gs.menu_state == melee.Menu.CHARACTER_SELECT
+                    and _needs_custom_slider_grab(p2_css, self.opp_character, opp_cpu_level)
+                ):
+                    assert p2_css is not None
+                    _grab_css_cpu_slider(gs, self.controller_p2, p2_css)
+                else:
+                    self.menu_helper.menu_helper_simple(
+                        gs,
+                        self.controller_p2,
+                        self.opp_character,
+                        self.stage,
+                        cpu_level=opp_cpu_level,
+                        costume=1,
+                        autostart=False,
+                    )
 
         raise TimeoutError(
             f"Timed out waiting to enter IN_GAME after {max_menu_frames} menu frames."
@@ -219,6 +339,8 @@ class MeleeEnv(gym.Env):
         self._prev_offstage_dist = self._ledge_distance(gs, p1)
         self._total_dmg_dealt = 0.0
         self._total_dmg_taken = 0.0
+        self._needs_recovery = False
+        self._last_hit_frame = -10_000
 
         obs = encode_gamestate(
             gs,
@@ -226,6 +348,7 @@ class MeleeEnv(gym.Env):
             opp_port=self.p2_port,
             prev_action=self._prev_action,
             max_projectiles=self.env_config.max_projectiles,
+            include_opp_ledge=self.env_config.include_opp_ledge,
         )
         return obs, {"frame": gs.frame, "cpu_level": self.env_config.cpu_level}
 
@@ -256,12 +379,16 @@ class MeleeEnv(gym.Env):
         # Optional self-play opponent action computed once per decision step
         opp_act: Optional[Tuple[int, int, int]] = None
         if self.opponent_policy is not None and self._gamestate is not None:
+            opp_include_ledge = getattr(
+                self.opponent_policy, "include_opp_ledge", self.env_config.include_opp_ledge
+            )
             opp_obs = encode_gamestate(
                 self._gamestate,
                 my_port=self.p2_port,
                 opp_port=self.p1_port,
                 prev_action=self._prev_opp_action,
                 max_projectiles=self.env_config.max_projectiles,
+                include_opp_ledge=bool(opp_include_ledge),
             )
             raw_opp = self.opponent_policy(opp_obs, self._step_count == 1)
             opp_act = (int(raw_opp[0]), int(raw_opp[1]), int(raw_opp[2]))
@@ -324,6 +451,7 @@ class MeleeEnv(gym.Env):
             opp_port=self.p2_port,
             prev_action=self._prev_action,
             max_projectiles=self.env_config.max_projectiles,
+            include_opp_ledge=self.env_config.include_opp_ledge,
         )
         return obs, float(total_reward), terminated, truncated, info
 
@@ -350,6 +478,39 @@ class MeleeEnv(gym.Env):
         self._total_dmg_dealt += dmg_dealt
         self._total_dmg_taken += dmg_taken
         reward += cfg.damage_reward_scale * (dmg_dealt - dmg_taken)
+        if dmg_taken > 0.0:
+            self._last_hit_frame = int(gs.frame)
+
+        # Persistent, un-hackable forced-recovery bonus:
+        # arms only when knocked offstage by the opponent, pays once on ledge-grab or onstage landing.
+        action_val = int(p1.action.value) if hasattr(p1.action, "value") else int(p1.action or 0)
+        is_dead_or_halo = action_val <= 10 or p1.action in (
+            melee.Action.ON_HALO_DESCENT,
+            melee.Action.ON_HALO_WAIT,
+        )
+        if my_stocks < self._prev_my_stocks or is_dead_or_halo:
+            self._needs_recovery = False
+            self._last_hit_frame = -10_000
+        elif cfg.recovery_bonus > 0.0:
+            is_on_ledge = p1.action in (
+                melee.Action.EDGE_CATCHING,
+                melee.Action.EDGE_HANGING,
+            )
+            is_safe_onstage = (not bool(p1.off_stage)) and bool(p1.on_ground)
+            if self._needs_recovery:
+                if is_on_ledge or is_safe_onstage:
+                    reward += cfg.recovery_bonus
+                    self._needs_recovery = False
+                    self._last_hit_frame = -10_000
+            else:
+                was_hit_recently = (int(gs.frame) - self._last_hit_frame) <= 60
+                in_knockback = (
+                    p1.hitstun_frames_left > 0
+                    or p1.action == melee.Action.TUMBLING
+                    or (was_hit_recently and not bool(p1.on_ground))
+                )
+                if bool(p1.off_stage) and (not is_on_ledge) and in_knockback:
+                    self._needs_recovery = True
 
         # Annealed shaping (off-stage recovery + anti-stall engagement)
         ledge_dist = self._ledge_distance(gs, p1)

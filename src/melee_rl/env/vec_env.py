@@ -13,6 +13,7 @@ import torch
 
 from melee_rl.config import DolphinConfig, EnvConfig
 from melee_rl.env.melee_env import MeleeEnv
+from melee_rl.env.observation import continuous_obs_dim
 from melee_rl.model.policy import RecurrentActorCritic
 
 
@@ -22,6 +23,9 @@ class _CheckpointOpponent:
     def __init__(self, checkpoint_path: str) -> None:
         self.model, _ = RecurrentActorCritic.load(checkpoint_path, device="cpu")
         self.model.eval()
+        self.include_opp_ledge = (
+            self.model.continuous_dim == continuous_obs_dim(4, include_opp_ledge=True)
+        )
         self.hidden = self.model.initial_hidden(1, device="cpu")
 
     def __call__(self, obs: Dict[str, np.ndarray], reset_hidden: bool) -> Tuple[int, int, int]:

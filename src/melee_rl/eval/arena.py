@@ -13,7 +13,14 @@ from rich.table import Table
 
 from melee_rl.config import DolphinConfig, EnvConfig
 from melee_rl.env.dolphin_launcher import create_console, start_console
-from melee_rl.env.melee_env import MeleeEnv, _resolve_enum
+from melee_rl.env.melee_env import (
+    MeleeEnv,
+    _grab_css_cpu_slider,
+    _is_css_player_ready,
+    _needs_custom_slider_grab,
+    _resolve_enum,
+)
+from melee_rl.env.observation import continuous_obs_dim
 from melee_rl.eval.elo import (
     MatchLedger,
     MatchRecord,
@@ -55,12 +62,33 @@ def _run_cpu_vs_cpu_batch(
                         in_game = True
                         break
                 else:
-                    menu_helper.menu_helper_simple(
-                        gs, ctrl_p1, char, stage, cpu_level=lvl_a, costume=0, autostart=True
+                    p1_css = gs.players.get(1)
+                    p2_css = gs.players.get(2)
+                    both_ready = (
+                        _is_css_player_ready(p1_css, char, lvl_a)
+                        and _is_css_player_ready(p2_css, char, lvl_b)
                     )
-                    menu_helper.menu_helper_simple(
-                        gs, ctrl_p2, char, stage, cpu_level=lvl_b, costume=1, autostart=False
-                    )
+                    p1_autostart = (gs.menu_state != melee.Menu.CHARACTER_SELECT) or both_ready
+                    if (
+                        gs.menu_state == melee.Menu.CHARACTER_SELECT
+                        and _needs_custom_slider_grab(p1_css, char, lvl_a)
+                    ):
+                        assert p1_css is not None
+                        _grab_css_cpu_slider(gs, ctrl_p1, p1_css)
+                    else:
+                        menu_helper.menu_helper_simple(
+                            gs, ctrl_p1, char, stage, cpu_level=lvl_a, costume=0, autostart=p1_autostart
+                        )
+                    if (
+                        gs.menu_state == melee.Menu.CHARACTER_SELECT
+                        and _needs_custom_slider_grab(p2_css, char, lvl_b)
+                    ):
+                        assert p2_css is not None
+                        _grab_css_cpu_slider(gs, ctrl_p2, p2_css)
+                    else:
+                        menu_helper.menu_helper_simple(
+                            gs, ctrl_p2, char, stage, cpu_level=lvl_b, costume=1, autostart=False
+                        )
             if not in_game:
                 continue
 
@@ -201,6 +229,10 @@ def _run_agent_eval_batch(
 
     d_cfg = DolphinConfig(**dolphin_dict)
     e_cfg = EnvConfig(**env_dict)
+    e_cfg.include_opp_ledge = (
+        policy.continuous_dim
+        == continuous_obs_dim(e_cfg.max_projectiles, include_opp_ledge=True)
+    )
     env = MeleeEnv(
         dolphin_config=d_cfg,
         env_config=e_cfg,
