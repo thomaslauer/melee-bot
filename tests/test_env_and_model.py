@@ -445,3 +445,75 @@ def test_forced_recovery_bonus_is_unhackable() -> None:
     r_die = env._compute_frame_reward(gs, gs.players[1], gs.players[2])
     assert np.isclose(r_die, -1.0)
     assert not env._needs_recovery
+
+
+def test_act_with_diagnostics_and_live_hud() -> None:
+    import urllib.request
+
+    from melee_rl.eval.live_hud import LiveHudServer, TerminalHud
+
+    cont_dim = continuous_obs_dim(4)
+    for ar in (False, True):
+        model = RecurrentActorCritic(
+            cont_dim, ACTION_DIMS, ModelConfig(hidden_dim=32, autoregressive_heads=ar)
+        )
+        model.eval()
+        cont = torch.randn(1, cont_dim)
+        aids = torch.zeros(1, 2, dtype=torch.long)
+        h = model.initial_hidden(1)
+        diag = model.act_with_diagnostics(cont, aids, h, deterministic=True)
+        assert diag["actions"].shape == (1, 3)
+        assert diag["values"].shape == (1,)
+        assert [p.shape for p in diag["probs"]] == [(1, 17), (1, 5), (1, 6)]
+        for p in diag["probs"]:
+            assert torch.allclose(p.sum(dim=-1), torch.ones(1), atol=1e-5)
+
+    # Verify TerminalHud & LiveHudServer render/publish without error
+    sample_meta = {
+        "type": "meta",
+        "checkpoint": "runs/fox_fd_ar/latest.pt",
+        "trained_step": 123456,
+        "cpu_level": 5,
+        "autoregressive": True,
+        "deterministic": False,
+    }
+    sample_step = {
+        "type": "step",
+        "frame": 300,
+        "p1_stocks": 4,
+        "p2_stocks": 3,
+        "p1_pct": 42.0,
+        "p2_pct": 88.0,
+        "p1_action": "UPSMASH",
+        "p2_action": "SHIELD",
+        "p1_offstage": False,
+        "p2_offstage": False,
+        "action": [1, 2, 5],
+        "main_probs": [1.0 / 17.0] * 17,
+        "c_probs": [0.2] * 5,
+        "btn_probs": [0.1, 0.1, 0.1, 0.1, 0.1, 0.5],
+        "value": 0.42,
+        "ent_main": 2.0,
+        "ent_c": 1.1,
+        "ent_btn": 0.9,
+        "ent_total": 4.0,
+        "event": "cpu_ko",
+    }
+    thud = TerminalHud(refresh_hz=10.0)
+    try:
+        thud.publish(sample_meta)
+        thud.publish({"type": "reset", "game": 1, "total_games": 1})
+        thud.publish(sample_step)
+    finally:
+        thud.close()
+
+    server = LiveHudServer(port=0)
+    try:
+        server.publish(sample_meta)
+        server.publish(sample_step)
+        with urllib.request.urlopen(server.url, timeout=3) as resp:
+            body = resp.read().decode("utf-8")
+            assert resp.status == 200
+            assert "Melee RL" in body
+    finally:
+        server.close()
