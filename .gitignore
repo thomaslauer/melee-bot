@@ -4,7 +4,7 @@ __pycache__/
 .pytest_cache/
 runs/
 mlruns/
-data/
+/data/
 *.pt
 *.slp
 .DS_Store
