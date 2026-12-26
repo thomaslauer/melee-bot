@@ -11,7 +11,7 @@ import math
 import os
 from collections import Counter
 from collections.abc import Collection, Sequence
-from concurrent.futures import ProcessPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ProcessPoolExecutor, wait
 from pathlib import Path
 from typing import Any
 
@@ -41,6 +41,9 @@ SHOULDER_THRESHOLD: float = 0.3
 
 # Canonical button names matching BUTTON_CHOICES = (None, A, B, Y, Z, L)
 BUTTON_NAMES: tuple[str, ...] = ("None", "A", "B", "Y", "Z", "L")
+
+# Bytes per GiB used for --target-gb disk budgeting (matches `du -sh` GiB reporting)
+BYTES_PER_GB: int = 1024**3
 
 # Button priority order when resolving multi-button frames / 2-frame windows:
 # B (2) > Y (3) > Z (4) > L (5) > A (1) > None (0).
@@ -118,7 +121,7 @@ def _folded_button_flags(
 
 
 def _resolve_button_priority(flags: Sequence[bool]) -> int:
-    """Resolve folded button flags via `BUTTON_PRIORITY` (`B > Y > L > Z > A > None`)."""
+    """Resolve folded button flags via `BUTTON_PRIORITY` (`B > Y > Z > L > A > None`)."""
     for idx in BUTTON_PRIORITY:
         if idx != 0 and flags[idx]:
             return idx
@@ -418,9 +421,74 @@ def parse_slp_file(
     return trajectories
 
 
-def _parse_worker(args: tuple[Any, ...]) -> tuple[str, list[dict[str, Any]]]:
+def plan_replay_downloads(
+    remote_entries: Sequence[tuple[str, int]],
+    existing_files: dict[str, int] | None = None,
+    *,
+    target_gb: float | None = None,
+    max_files: int | None = None,
+    fd_only: bool = False,
+) -> dict[str, Any]:
+    """Select which remote `.slp` files to download to meet a byte and/or file budget.
+
+    Skips filenames already present (non-empty) in `existing_files` and counts their
+    existing bytes toward `target_gb` (GiB, `1024**3` bytes) and `max_files`.
+    """
+    if target_gb is not None and target_gb <= 0:
+        raise ValueError(f"target_gb must be positive, got {target_gb}")
+    if max_files is not None and max_files <= 0:
+        raise ValueError(f"max_files must be positive, got {max_files}")
+
+    existing_map: dict[str, int] = {
+        name: int(sz) for name, sz in (existing_files or {}).items() if int(sz) > 0
+    }
+    existing_count = len(existing_map)
+    existing_bytes = sum(existing_map.values())
+    target_bytes = round(target_gb * BYTES_PER_GB) if target_gb is not None else None
+
+    candidates = [
+        (path, max(0, int(size)))
+        for path, size in remote_entries
+        if path.endswith(".slp")
+    ]
+    if fd_only:
+        fd_candidates = [item for item in candidates if "(FD)" in item[0]]
+        if fd_candidates:
+            candidates = fd_candidates
+
+    to_download: list[tuple[str, int]] = []
+    seen_names: set[str] = set(existing_map)
+    total_bytes = existing_bytes
+    total_files = existing_count
+
+    for remote_path, size_bytes in candidates:
+        if target_bytes is not None and total_bytes >= target_bytes:
+            break
+        if max_files is not None and total_files >= max_files:
+            break
+        filename = Path(remote_path).name
+        if filename in seen_names:
+            continue
+        seen_names.add(filename)
+        to_download.append((remote_path, size_bytes))
+        total_bytes += size_bytes
+        total_files += 1
+
+    return {
+        "to_download": to_download,
+        "existing_count": existing_count,
+        "existing_bytes": existing_bytes,
+        "planned_new_bytes": total_bytes - existing_bytes,
+        "projected_total_bytes": total_bytes,
+        "projected_total_files": total_files,
+        "target_bytes": target_bytes,
+    }
+
+
+def _parse_worker(args: tuple[Any, ...]) -> tuple[int, str, list[dict[str, Any]]]:
     """Top-level picklable worker for multiprocessing `.slp` parsing."""
     (
+        file_idx,
         slp_path,
         character_name,
         frame_skip,
@@ -441,7 +509,7 @@ def _parse_worker(args: tuple[Any, ...]) -> tuple[str, list[dict[str, Any]]]:
         fd_only=fd_only,
         shoulder_threshold=shoulder_threshold,
     )
-    return str(slp_path), trajs
+    return file_idx, str(slp_path), trajs
 
 
 def _write_shard(
@@ -540,6 +608,7 @@ def build_bc_shards(
 
     work_items = [
         (
+            file_idx,
             str(p),
             char_enum.name,
             frame_skip,
@@ -549,46 +618,10 @@ def build_bc_shards(
             fd_only,
             shoulder_threshold,
         )
-        for p in slp_files
+        for file_idx, p in enumerate(slp_files)
     ]
 
-    # Collect parsed trajectories keyed by path so output order is deterministic
-    parsed_by_path: dict[str, list[dict[str, Any]]] = {}
-    files_with_trajs = 0
-    files_skipped = 0
-
-    if workers == 1:
-        for idx, item in enumerate(work_items, start=1):
-            path_str, trajs = _parse_worker(item)
-            parsed_by_path[path_str] = trajs
-            if trajs:
-                files_with_trajs += 1
-            else:
-                files_skipped += 1
-            if show_progress and (idx % 50 == 0 or idx == len(work_items)):
-                print(
-                    f"[preprocess] Parsed {idx}/{len(work_items)} files "
-                    f"(kept={files_with_trajs}, skipped={files_skipped})",
-                    flush=True,
-                )
-    else:
-        with ProcessPoolExecutor(max_workers=workers) as ex:
-            futures = [ex.submit(_parse_worker, item) for item in work_items]
-            for done_count, fut in enumerate(as_completed(futures), start=1):
-                path_str, trajs = fut.result()
-                parsed_by_path[path_str] = trajs
-                if trajs:
-                    files_with_trajs += 1
-                else:
-                    files_skipped += 1
-                if show_progress and (done_count % 50 == 0 or done_count == len(work_items)):
-                    print(
-                        f"[preprocess] Parsed {done_count}/{len(work_items)} files "
-                        f"(kept={files_with_trajs}, skipped={files_skipped})",
-                        flush=True,
-                    )
-
-    # Assemble shards deterministically in sorted filename order
+    # Stream-flush shards deterministically in sorted file order to bound peak RAM
     shard_paths: list[str] = []
     buffer_trajs: list[dict[str, Any]] = []
     buffer_steps = 0
@@ -598,6 +631,9 @@ def build_bc_shards(
     total_button_counts: Counter[str] = Counter()
     total_main_nonneutral = 0
     total_c_nonneutral = 0
+    files_with_trajs = 0
+    files_skipped = 0
+    stop_early = False
 
     def _flush() -> None:
         nonlocal buffer_trajs, buffer_steps
@@ -616,11 +652,10 @@ def build_bc_shards(
         buffer_trajs = []
         buffer_steps = 0
 
-    stop_early = False
-    for p in slp_files:
-        if stop_early:
-            break
-        for traj in parsed_by_path.get(str(p), ()):
+    def _ingest_trajs(trajs: list[dict[str, Any]]) -> None:
+        nonlocal buffer_steps, total_steps, total_trajs, total_main_nonneutral
+        nonlocal total_c_nonneutral, stop_early
+        for traj in trajs:
             n = int(traj["continuous"].shape[0])
             if max_steps is not None and total_steps > 0 and (total_steps + n) > max_steps:
                 stop_early = True
@@ -633,6 +668,73 @@ def build_bc_shards(
             total_c_nonneutral += int(np.count_nonzero(traj["target_actions"][:, 1]))
             if buffer_steps >= steps_per_shard:
                 _flush()
+
+    if workers == 1:
+        for idx, item in enumerate(work_items, start=1):
+            if stop_early:
+                break
+            _, _, trajs = _parse_worker(item)
+            if trajs:
+                files_with_trajs += 1
+                _ingest_trajs(trajs)
+            else:
+                files_skipped += 1
+            if show_progress and (idx % 50 == 0 or idx == len(work_items)):
+                print(
+                    f"[preprocess] Parsed {idx}/{len(work_items)} files "
+                    f"(kept={files_with_trajs}, skipped={files_skipped}, "
+                    f"shards={len(shard_paths)}, steps={total_steps:,})",
+                    flush=True,
+                )
+    else:
+        ready: dict[int, list[dict[str, Any]]] = {}
+        next_emit_idx = 0
+        next_submit_idx = 0
+        done_count = 0
+        max_in_flight = max(workers * 4, 16)
+
+        with ProcessPoolExecutor(max_workers=workers) as ex:
+            in_flight: set[Any] = set()
+            while (next_submit_idx < len(work_items) and not stop_early) or in_flight:
+                while (
+                    not stop_early
+                    and next_submit_idx < len(work_items)
+                    and len(in_flight) < max_in_flight
+                ):
+                    in_flight.add(ex.submit(_parse_worker, work_items[next_submit_idx]))
+                    next_submit_idx += 1
+
+                if not in_flight:
+                    break
+
+                done_futs, in_flight = wait(in_flight, return_when=FIRST_COMPLETED)
+                for fut in done_futs:
+                    file_idx, _, trajs = fut.result()
+                    done_count += 1
+                    if trajs:
+                        files_with_trajs += 1
+                    else:
+                        files_skipped += 1
+                    ready[file_idx] = trajs
+
+                while next_emit_idx in ready and not stop_early:
+                    _ingest_trajs(ready.pop(next_emit_idx))
+                    next_emit_idx += 1
+
+                if stop_early:
+                    ready.clear()
+                    for pending in in_flight:
+                        pending.cancel()
+
+                if show_progress and (
+                    done_count % 50 == 0 or done_count == len(work_items)
+                ):
+                    print(
+                        f"[preprocess] Parsed {done_count}/{len(work_items)} files "
+                        f"(kept={files_with_trajs}, skipped={files_skipped}, "
+                        f"shards={len(shard_paths)}, steps={total_steps:,})",
+                        flush=True,
+                    )
 
     _flush()
 

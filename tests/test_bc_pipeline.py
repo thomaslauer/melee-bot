@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import inspect
+import json
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -15,11 +16,13 @@ from melee_rl.config import DolphinConfig, EnvConfig, ModelConfig, PPOConfig
 from melee_rl.data.slp_dataset import (
     BUTTON_NAMES,
     BUTTON_PRIORITY,
+    BYTES_PER_GB,
     SHOULDER_THRESHOLD,
     aggregate_controller_states,
     build_bc_shards,
     controller_state_to_action,
     parse_slp_file,
+    plan_replay_downloads,
     quantize_c_stick,
     quantize_main_stick,
 )
@@ -33,8 +36,12 @@ from melee_rl.env.observation import continuous_obs_dim
 from melee_rl.model.policy import RecurrentActorCritic
 from melee_rl.train import ppo as ppo_mod
 from melee_rl.train.bc import (
+    OFFSTAGE_FEATURE_IDX,
     BCDataset,
+    ShardBufferedLoader,
     build_train_val_datasets,
+    build_train_val_loaders,
+    evaluate_bc,
     load_shard,
     train_bc,
 )
@@ -74,10 +81,21 @@ def _write_synthetic_shard(
     cont = rng.standard_normal((total, cont_dim)).astype(np.float32)
     action_ids = rng.integers(0, 300, size=(total, 2), dtype=np.int64)
     # Construct learnable target_actions deterministically correlated with cont[:, :3]
-    # so BC smoke training reliably decreases loss.
+    # so BC smoke training reliably decreases loss. Also mark ~20% of steps offstage
+    # (`cont[:, 9] = 1.0`) with B/Y targets so offstage recovery metrics are exercised.
+    offstage_mask = cont[:, 2] > 0.85
+    cont[:, OFFSTAGE_FEATURE_IDX] = offstage_mask.astype(np.float32)
     main_t = ((cont[:, 0] > 0.0).astype(np.int64) * 1 + (cont[:, 1] > 0.5).astype(np.int64) * 2) % ACTION_DIMS[0]
     c_t = ((cont[:, 2] > 0.8).astype(np.int64) * 1) % ACTION_DIMS[1]
-    btn_t = np.where(cont[:, 0] > 0.7, 2, np.where(cont[:, 1] > 0.7, 3, 0)).astype(np.int64)
+    btn_t = np.where(
+        offstage_mask & (cont[:, 0] >= 0.0),
+        2,
+        np.where(
+            offstage_mask & (cont[:, 0] < 0.0),
+            3,
+            np.where(cont[:, 0] > 0.7, 2, np.where(cont[:, 1] > 0.7, 3, 0)),
+        ),
+    ).astype(np.int64)
     target_actions = np.stack([main_t, c_t, btn_t], axis=-1)
     dones = np.zeros(total, dtype=np.float32)
     for i in range(num_trajs):
@@ -414,38 +432,285 @@ def test_train_bc_smoke_and_checkpoint_load_compatibility(tmp_path: Path) -> Non
 
 
 def test_real_bc_shard_contract_if_present() -> None:
-    shard0 = Path("data/bc_shards/shard_000.pt")
-    if not shard0.exists():
-        pytest.skip("data/bc_shards/shard_000.pt not present")
+    checked_any = False
+    for shard0 in (
+        Path("data/bc_shards/shard_000.pt"),
+        Path("data/bc_shards_2gb/shard_000.pt"),
+    ):
+        if not shard0.exists():
+            continue
+        checked_any = True
 
-    data = load_shard(shard0)
-    cont = data["continuous"]
-    aids = data["action_ids"]
-    tacts = data["target_actions"]
-    dones = data["dones"]
-    meta = data["meta"]
+        data = load_shard(shard0)
+        cont = data["continuous"]
+        aids = data["action_ids"]
+        tacts = data["target_actions"]
+        dones = data["dones"]
+        meta = data["meta"]
 
-    assert cont.shape[1] == 97
-    assert aids.shape == (cont.shape[0], 2)
-    assert int(aids.min().item()) >= 0
-    assert torch.isfinite(cont).all()
-    assert dones[0].item() == 1.0
-    assert int((dones > 0.5).sum().item()) == int(meta["num_trajectories"])
-    assert meta["frame_skip"] == 1
-    assert meta["include_opp_ledge"] is True
-    assert tuple(meta["action_dims"]) == ACTION_DIMS
+        assert cont.shape[1] == 97
+        assert aids.shape == (cont.shape[0], 2)
+        assert int(aids.min().item()) >= 0
+        assert torch.isfinite(cont).all()
+        assert dones[0].item() == 1.0
+        assert int((dones > 0.5).sum().item()) == int(meta["num_trajectories"])
+        assert meta["frame_skip"] == 1
+        assert meta["include_opp_ledge"] is True
+        assert tuple(meta["action_dims"]) == ACTION_DIMS
 
-    for i, dim in enumerate(ACTION_DIMS):
-        assert int(tacts[:, i].min().item()) >= 0
-        assert int(tacts[:, i].max().item()) < dim
+        for i, dim in enumerate(ACTION_DIMS):
+            assert int(tacts[:, i].min().item()) >= 0
+            assert int(tacts[:, i].max().item()) < dim
 
-    # Verify prev_action one-hot (last 28 floats of continuous) matches target_actions[t-1]
-    # and resets to (0, 0, 0) whenever dones[t] == 1.0 (zero target leakage!).
-    zero_oh = torch.from_numpy(action_to_onehot((0, 0, 0)))
-    assert torch.allclose(cont[0, -28:], zero_oh)
-    if cont.shape[0] > 1 and dones[1].item() < 0.5:
-        prev_expected = torch.from_numpy(action_to_onehot(tacts[0].tolist()))
-        assert torch.allclose(cont[1, -28:], prev_expected)
+        # Verify prev_action one-hot (last 28 floats of continuous) matches target_actions[t-1]
+        # and resets to (0, 0, 0) whenever dones[t] == 1.0 (zero target leakage!).
+        zero_oh = torch.from_numpy(action_to_onehot((0, 0, 0)))
+        assert torch.allclose(cont[0, -28:], zero_oh)
+        if cont.shape[0] > 1 and dones[1].item() < 0.5:
+            prev_expected = torch.from_numpy(action_to_onehot(tacts[0].tolist()))
+            assert torch.allclose(cont[1, -28:], prev_expected)
+
+    if not checked_any:
+        pytest.skip("No real BC shards present under data/bc_shards*.")
+
+
+def test_plan_replay_downloads_target_gb_budgeting() -> None:
+    half_gb = BYTES_PER_GB // 2
+    remote = [
+        ("FOX/batch_00/game_01 (FD).slp", half_gb),
+        ("FOX/batch_00/game_02 (BF).slp", half_gb),
+        ("FOX/batch_00/game_03 (FD).slp", half_gb),
+        ("FOX/batch_01/game_03 (FD).slp", half_gb),  # duplicate filename across batch
+        ("FOX/batch_01/game_04 (DL).slp", half_gb),
+        ("FOX/batch_01/game_05 (FD).slp", half_gb),
+        ("FOX/batch_01/readme.txt", 1024),  # non-.slp ignored
+    ]
+    existing = {"game_01 (FD).slp": half_gb, "empty.slp": 0}
+
+    # Target 1.5 GiB with 0.5 GiB already on disk -> should pick exactly 2 new files (game_02, game_03)
+    plan = plan_replay_downloads(remote, existing_files=existing, target_gb=1.5)
+    assert plan["existing_count"] == 1
+    assert plan["existing_bytes"] == half_gb
+    assert [p for p, _ in plan["to_download"]] == [
+        "FOX/batch_00/game_02 (BF).slp",
+        "FOX/batch_00/game_03 (FD).slp",
+    ]
+    assert plan["projected_total_files"] == 3
+    assert plan["projected_total_bytes"] == 3 * half_gb
+
+    # Duplicate filename game_03 is skipped when needing 2.0 GiB (picks game_04 instead)
+    plan_2gb = plan_replay_downloads(remote, existing_files=existing, target_gb=2.0)
+    assert [p for p, _ in plan_2gb["to_download"]] == [
+        "FOX/batch_00/game_02 (BF).slp",
+        "FOX/batch_00/game_03 (FD).slp",
+        "FOX/batch_01/game_04 (DL).slp",
+    ]
+
+    # Already satisfied budget -> empty download plan
+    plan_done = plan_replay_downloads(remote, existing_files=existing, target_gb=0.4)
+    assert plan_done["to_download"] == []
+    assert plan_done["planned_new_bytes"] == 0
+
+    # fd_only selects only (FD) replays (skipping game_02 BF and game_04 DL)
+    plan_fd = plan_replay_downloads(remote, existing_files=existing, target_gb=1.5, fd_only=True)
+    assert [p for p, _ in plan_fd["to_download"]] == [
+        "FOX/batch_00/game_03 (FD).slp",
+        "FOX/batch_01/game_05 (FD).slp",
+    ]
+
+    # max_files caps total files (existing + new)
+    plan_cap = plan_replay_downloads(remote, existing_files=existing, max_files=2)
+    assert len(plan_cap["to_download"]) == 1
+    assert plan_cap["projected_total_files"] == 2
+
+    with pytest.raises(ValueError, match="target_gb"):
+        plan_replay_downloads(remote, target_gb=0.0)
+
+
+def test_shard_buffered_loader_and_offstage_metrics(tmp_path: Path) -> None:
+    cont_dim = continuous_obs_dim(4, include_opp_ledge=True)
+    for i in range(6):
+        _write_synthetic_shard(
+            tmp_path / f"shard_{i:03d}.pt",
+            num_trajs=2,
+            traj_len=64,
+            cont_dim=cont_dim,
+            seed=100 + i,
+        )
+
+    train_loader, val_loader, info = build_train_val_loaders(
+        tmp_path,
+        seq_len=32,
+        batch_size=4,
+        val_fraction=0.2,
+        shard_buffer_size=2,
+        seed=42,
+    )
+    assert isinstance(train_loader, ShardBufferedLoader)
+    assert isinstance(val_loader, ShardBufferedLoader)
+    assert info["loader_mode"] == "shard_buffered"
+    assert info["split_mode"] == "shard"
+    assert info["train_shards"] == 5
+    assert info["val_shards"] == 1
+    assert set(train_loader.shard_paths).isdisjoint(set(val_loader.shard_paths))
+
+    # Bounded RAM buffer: at most 2 shards loaded at once across 5 train shards -> 3 buffers
+    batches_ep1 = list(train_loader.iter_epoch(1))
+    assert train_loader.last_epoch_max_shards == 2
+    assert train_loader.last_epoch_buffers == 3
+    total_chunks = sum(int(b["continuous"].shape[0]) for b in batches_ep1)
+    assert total_chunks == info["train_chunks"]
+
+    # Deterministic shuffling for the same epoch index
+    batches_ep1_repeat = list(train_loader.iter_epoch(1))
+    assert torch.equal(batches_ep1[0]["continuous"], batches_ep1_repeat[0]["continuous"])
+
+    # evaluate_bc computes finite per-button recall and offstage B/Y metrics on ShardBufferedLoader
+    policy = RecurrentActorCritic(
+        cont_dim, ACTION_DIMS, ModelConfig(hidden_dim=32, autoregressive_heads=True)
+    )
+    metrics = evaluate_bc(policy, val_loader, torch.device("cpu"))
+    assert metrics["offstage_frames"] > 0
+    assert set(metrics["btn_recall"].keys()) == set(BUTTON_NAMES)
+    for k in (
+        "loss",
+        "main_acc",
+        "c_acc",
+        "btn_acc",
+        "b_recall",
+        "y_recall",
+        "offstage_btn_acc",
+        "offstage_b_acc",
+        "offstage_y_acc",
+        "offstage_by_acc",
+        "offstage_pred_b_rate",
+        "offstage_pred_y_rate",
+    ):
+        assert 0.0 <= float(metrics[k]) or k == "loss"
+        assert np.isfinite(metrics[k])
+
+
+def test_train_bc_incremental_checkpoints_resume_and_early_stopping(tmp_path: Path) -> None:
+    shards_dir = tmp_path / "shards"
+    shards_dir.mkdir()
+    cont_dim = continuous_obs_dim(4, include_opp_ledge=True)
+    for i in range(6):
+        _write_synthetic_shard(
+            shards_dir / f"shard_{i:03d}.pt",
+            num_trajs=3,
+            traj_len=64,
+            cont_dim=cont_dim,
+            seed=200 + i,
+        )
+
+    save_dir = tmp_path / "bc_run"
+    res1 = train_bc(
+        shards_dir=shards_dir,
+        save_dir=save_dir,
+        epochs=4,
+        batch_size=8,
+        seq_len=32,
+        lr=3e-3,
+        lr_min=1e-4,
+        warmup_epochs=1,
+        label_smoothing=0.05,
+        patience=8,
+        shard_buffer_size=2,
+        checkpoint_interval=2,
+        device="cpu",
+        seed=42,
+        model_config=ModelConfig(hidden_dim=32, autoregressive_heads=True),
+        enable_mlflow=False,
+    )
+
+    assert res1["epochs_trained"] == 4
+    assert res1["stopped_early"] is False
+    assert res1["dataset_info"]["loader_mode"] == "shard_buffered"
+
+    # Incremental PPO-ready checkpoints exist at epoch 2 and epoch 4 without optimizer state
+    ep2_ckpt = save_dir / "checkpoints" / "bc_epoch_002.pt"
+    ep4_ckpt = save_dir / "checkpoints" / "bc_epoch_004.pt"
+    assert ep2_ckpt.exists() and ep4_ckpt.exists()
+    assert not (save_dir / "checkpoints" / "bc_epoch_001.pt").exists()
+    p_ep2, meta_ep2 = RecurrentActorCritic.load(str(ep2_ckpt), device="cpu")
+    assert p_ep2.continuous_dim == 97
+    assert meta_ep2["bc_epochs"] == 2
+    assert "optimizer_state_dict" not in meta_ep2
+    assert "bc_offstage_b_acc" in meta_ep2 and "bc_offstage_y_acc" in meta_ep2
+
+    # Resume state, JSONL metrics, and TensorBoard directory exist
+    resume_state_path = save_dir / "bc_resume_state.pt"
+    jsonl_path = save_dir / "bc_metrics.jsonl"
+    tb_files = list((save_dir / "tb").glob("events.out.tfevents.*"))
+    assert resume_state_path.exists()
+    assert jsonl_path.exists()
+    assert len(tb_files) >= 1
+
+    resume_blob = torch.load(resume_state_path, map_location="cpu", weights_only=False)
+    for req_key in (
+        "model_state_dict",
+        "optimizer_state_dict",
+        "scheduler_state_dict",
+        "epoch",
+        "best_val_loss",
+        "epochs_without_improve",
+        "history",
+        "model_config",
+        "train_config",
+    ):
+        assert req_key in resume_blob
+    assert resume_blob["epoch"] == 4
+
+    lines1 = [json.loads(ln) for ln in jsonl_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert [r["epoch"] for r in lines1] == [1, 2, 3, 4]
+    assert all("offstage_b_acc" in r and "offstage_y_acc" in r and "btn_recall" in r for r in lines1)
+
+    # Resume training cleanly from epoch 4 -> epoch 6
+    res2 = train_bc(
+        shards_dir=shards_dir,
+        save_dir=save_dir,
+        epochs=6,
+        batch_size=8,
+        seq_len=32,
+        lr=3e-3,
+        lr_min=1e-4,
+        warmup_epochs=1,
+        label_smoothing=0.05,
+        patience=8,
+        shard_buffer_size=2,
+        checkpoint_interval=2,
+        resume_bc=resume_state_path,
+        device="cpu",
+        seed=42,
+        enable_mlflow=False,
+    )
+    assert res2["epochs_trained"] == 6
+    assert len(res2["history"]) == 6
+    assert (save_dir / "checkpoints" / "bc_epoch_006.pt").exists()
+    lines2 = [json.loads(ln) for ln in jsonl_path.read_text(encoding="utf-8").splitlines() if ln.strip()]
+    assert [r["epoch"] for r in lines2] == [1, 2, 3, 4, 5, 6]
+
+    # Early stopping triggers when patience=1 and LR=0 (so val_loss cannot improve after epoch 1)
+    es_dir = tmp_path / "bc_early_stop"
+    res_es = train_bc(
+        shards_dir=shards_dir,
+        save_dir=es_dir,
+        epochs=6,
+        batch_size=8,
+        seq_len=32,
+        lr=0.0,
+        lr_min=0.0,
+        warmup_epochs=0,
+        patience=1,
+        shard_buffer_size=2,
+        checkpoint_interval=0,
+        device="cpu",
+        seed=42,
+        model_config=ModelConfig(hidden_dim=32, autoregressive_heads=True),
+        enable_mlflow=False,
+    )
+    assert res_es["stopped_early"] is True
+    assert res_es["epochs_trained"] == 2
 
 
 def test_60hz_defaults_across_config_data_and_bc() -> None:

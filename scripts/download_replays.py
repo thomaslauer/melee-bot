@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -13,7 +14,12 @@ from huggingface_hub import HfApi, hf_hub_download
 from rich.console import Console
 from rich.table import Table
 
-from melee_rl.data.slp_dataset import BUTTON_NAMES, build_bc_shards
+from melee_rl.data.slp_dataset import (
+    BUTTON_NAMES,
+    BYTES_PER_GB,
+    build_bc_shards,
+    plan_replay_downloads,
+)
 
 app = typer.Typer(add_completion=False)
 console = Console()
@@ -47,39 +53,127 @@ def _download_one(
     return dest_path
 
 
+def _scan_existing_replays(dest_dir: Path) -> dict[str, int]:
+    """Return `{filename: size_bytes}` for non-empty `.slp` files already in `dest_dir`."""
+    existing: dict[str, int] = {}
+    if not dest_dir.exists():
+        return existing
+    for p in dest_dir.glob("*.slp"):
+        try:
+            sz = p.stat().st_size
+        except OSError:
+            continue
+        if sz > 0:
+            existing[p.name] = sz
+    return existing
+
+
+def _expand_batch_subdirs(subdir: str) -> list[str]:
+    """Expand comma-separated subdirs and auto-append subsequent `batch_XX` folders if needed."""
+    parts = [s.strip().strip("/") for s in subdir.split(",") if s.strip()]
+    if not parts:
+        return ["FOX/batch_00"]
+    if len(parts) > 1:
+        return parts
+
+    m = re.match(r"^(.*batch_)(\d+)$", parts[0])
+    if not m:
+        return parts
+    prefix, num_str = m.group(1), m.group(2)
+    start_idx = int(num_str)
+    width = len(num_str)
+    return [f"{prefix}{idx:0{width}d}" for idx in range(start_idx, start_idx + 6)]
+
+
 def download_hf_replays(
     repo_id: str,
     subdir: str,
     dest_dir: Path,
-    max_files: int = 400,
+    max_files: int | None = None,
+    target_gb: float | None = None,
     fd_only: bool = False,
     download_workers: int = 8,
 ) -> list[Path]:
-    """Download up to `max_files` `.slp` replays from `repo_id/subdir` into `dest_dir`."""
+    """Incrementally download `.slp` replays from Hugging Face until file/byte budget is met.
+
+    Skips already-downloaded `.slp` files in `dest_dir`, counting their bytes toward
+    `target_gb` (GiB, `1024**3` bytes) and their count toward `max_files`. When a single
+    `batch_XX` folder runs out before meeting the budget, automatically checks subsequent
+    `batch_XX` folders.
+    """
     dest_dir.mkdir(parents=True, exist_ok=True)
-    api = HfApi()
-    console.print(
-        f"[cyan]Listing replays in[/cyan] [bold]{repo_id}/{subdir}[/bold] ..."
-    )
-    entries = [
-        e
-        for e in api.list_repo_tree(
-            repo_id=repo_id,
-            path_in_repo=subdir,
-            repo_type="dataset",
+    existing = _scan_existing_replays(dest_dir)
+    existing_bytes = sum(existing.values())
+
+    if target_gb is None and max_files is None:
+        max_files = 400
+
+    target_bytes = round(target_gb * BYTES_PER_GB) if target_gb is not None else None
+    if target_bytes is not None and existing_bytes >= target_bytes:
+        console.print(
+            f"[green]Already have {len(existing)} `.slp` replays "
+            f"({existing_bytes / BYTES_PER_GB:.2f} GiB >= target {target_gb:.2f} GiB) "
+            f"in {dest_dir}; skipping download.[/green]"
         )
-        if getattr(e, "path", "").endswith(".slp")
-    ]
-    entries.sort(key=lambda e: e.path)
+        return sorted(dest_dir.glob("*.slp"))
 
-    if fd_only:
-        fd_entries = [e for e in entries if "(FD)" in e.path]
-        if fd_entries:
-            entries = fd_entries
+    api = HfApi()
+    candidate_subdirs = _expand_batch_subdirs(subdir)
+    all_remote_entries: list[tuple[str, int]] = []
+    plan: dict | None = None
 
-    selected = entries[:max_files]
+    for folder in candidate_subdirs:
+        console.print(
+            f"[cyan]Listing replays in[/cyan] [bold]{repo_id}/{folder}[/bold] ..."
+        )
+        try:
+            entries = [
+                (e.path, int(getattr(e, "size", 0) or 0))
+                for e in api.list_repo_tree(
+                    repo_id=repo_id,
+                    path_in_repo=folder,
+                    repo_type="dataset",
+                )
+                if getattr(e, "path", "").endswith(".slp")
+            ]
+        except Exception as exc:  # noqa: BLE001
+            console.print(f"[yellow]Stopping subdir scan at {folder}: {exc}[/yellow]")
+            break
+
+        entries.sort(key=lambda item: item[0])
+        all_remote_entries.extend(entries)
+
+        plan = plan_replay_downloads(
+            all_remote_entries,
+            existing_files=existing,
+            target_gb=target_gb,
+            max_files=max_files,
+            fd_only=fd_only,
+        )
+        met_bytes = target_bytes is None or plan["projected_total_bytes"] >= target_bytes
+        met_files = max_files is None or plan["projected_total_files"] >= max_files
+        if met_bytes and met_files:
+            break
+        if target_bytes is not None and plan["projected_total_bytes"] >= target_bytes:
+            break
+        if max_files is not None and target_bytes is None and met_files:
+            break
+
+    if plan is None or not plan["to_download"]:
+        console.print(
+            f"[green]No new replays to download ({len(existing)} already present, "
+            f"{existing_bytes / BYTES_PER_GB:.2f} GiB).[/green]"
+        )
+        return sorted(dest_dir.glob("*.slp"))
+
+    to_download: list[tuple[str, int]] = plan["to_download"]
     console.print(
-        f"[cyan]Downloading[/cyan] {len(selected)} `.slp` replays into [bold]{dest_dir}[/bold] "
+        f"[cyan]Resuming download:[/cyan] {plan['existing_count']} existing "
+        f"({plan['existing_bytes'] / BYTES_PER_GB:.2f} GiB) + "
+        f"[bold]{len(to_download)} new[/bold] "
+        f"({plan['planned_new_bytes'] / BYTES_PER_GB:.2f} GiB) -> "
+        f"projected [bold]{plan['projected_total_files']} files / "
+        f"{plan['projected_total_bytes'] / BYTES_PER_GB:.2f} GiB[/bold] "
         f"(workers={download_workers}) ..."
     )
 
@@ -88,8 +182,8 @@ def download_hf_replays(
     t0 = time.time()
     with ThreadPoolExecutor(max_workers=max(1, download_workers)) as ex:
         futs = {
-            ex.submit(_download_one, repo_id, entry.path, dest_dir): entry.path
-            for entry in selected
+            ex.submit(_download_one, repo_id, remote_path, dest_dir): remote_path
+            for remote_path, _ in to_download
         }
         for idx, fut in enumerate(as_completed(futs), start=1):
             try:
@@ -97,14 +191,19 @@ def download_hf_replays(
             except Exception as exc:  # noqa: BLE001
                 failed += 1
                 console.print(f"[yellow]Download failed for {futs[fut]}: {exc}[/yellow]")
-            if idx % 50 == 0 or idx == len(selected):
+            if idx % 50 == 0 or idx == len(to_download):
                 elapsed = time.time() - t0
                 console.print(
-                    f"[download] {idx}/{len(selected)} complete "
+                    f"[download] {idx}/{len(to_download)} new complete "
                     f"(ok={len(downloaded)}, failed={failed}, elapsed={elapsed:.1f}s)"
                 )
 
-    return sorted(downloaded)
+    final_existing = _scan_existing_replays(dest_dir)
+    console.print(
+        f"[bold green]Replay directory ready:[/bold green] {len(final_existing)} `.slp` files, "
+        f"{sum(final_existing.values()) / BYTES_PER_GB:.2f} GiB in {dest_dir}"
+    )
+    return sorted(dest_dir.glob("*.slp"))
 
 
 def _print_summary(summary: dict) -> None:
@@ -150,7 +249,7 @@ def main(
     ),
     subdir: str = typer.Option(
         "FOX/batch_00",
-        help="Subdirectory inside the HF dataset repo.",
+        help="Subdirectory (or comma-separated list) inside the HF dataset repo.",
     ),
     replay_dir: str = typer.Option(
         "data/replays/fox",
@@ -160,9 +259,13 @@ def main(
         "data/bc_shards",
         help="Output directory for preprocessed `.pt` BC shards.",
     ),
-    max_files: int = typer.Option(
-        400,
-        help="Maximum number of `.slp` files to download and preprocess.",
+    max_files: int | None = typer.Option(
+        None,
+        help="Max `.slp` files to download/preprocess (defaults to 400 when --target-gb is unset).",
+    ),
+    target_gb: float | None = typer.Option(
+        None,
+        help="Optional target total replay size in GiB (e.g. 2.0); resumes incrementally.",
     ),
     character: str = typer.Option(
         "FOX",
@@ -212,6 +315,7 @@ def main(
             subdir=subdir,
             dest_dir=replay_path,
             max_files=max_files,
+            target_gb=target_gb,
             fd_only=fd_only,
             download_workers=download_workers,
         )
@@ -229,7 +333,7 @@ def main(
             fd_only=fd_only,
             steps_per_shard=steps_per_shard,
             max_steps=max_steps,
-            max_files=max_files if skip_download else None,
+            max_files=max_files,
             num_workers=workers,
         )
         console.print(f"\n[cyan]Preprocessing finished in {time.time() - t0:.1f}s[/cyan]")
