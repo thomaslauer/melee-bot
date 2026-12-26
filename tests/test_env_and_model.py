@@ -14,6 +14,7 @@ from melee_rl.env.melee_env import (
     MeleeEnv,
     _css_cpu_slider_x,
     _is_css_player_ready,
+    _needs_custom_controller_toggle,
     _needs_custom_slider_grab,
 )
 from melee_rl.env.observation import continuous_obs_dim, encode_gamestate, make_observation_space
@@ -389,6 +390,20 @@ def test_css_player_readiness_gate() -> None:
     assert not _needs_custom_slider_grab(_p(melee.Character.FOX, True, cpu, 5), melee.Character.FOX, 5)
     assert _css_cpu_slider_x(2, 1) < _css_cpu_slider_x(2, 3) < _css_cpu_slider_x(2, 9)
 
+    # Custom controller toggle handles both CPU->HMN and HMN->CPU (even when Melee remembers cpu_level==9)
+    assert _needs_custom_controller_toggle(_p(melee.Character.FOX, True, cpu, 9), melee.Character.FOX, 0)
+    assert not _needs_custom_controller_toggle(_p(melee.Character.FOX, True, hmn, 9), melee.Character.FOX, 0)
+    assert not _needs_custom_controller_toggle(
+        _p(melee.Character.FOX, True, cpu, 9, slider=True), melee.Character.FOX, 0
+    )
+    assert _needs_custom_controller_toggle(_p(melee.Character.FOX, True, hmn, 9), melee.Character.FOX, 9)
+    assert _needs_custom_controller_toggle(_p(melee.Character.FOX, True, hmn, 0), melee.Character.FOX, 9)
+    assert not _needs_custom_controller_toggle(_p(melee.Character.FOX, False, hmn, 9), melee.Character.FOX, 9)
+    assert not _needs_custom_controller_toggle(
+        _p(melee.Character.FOX, True, hmn, 9, slider=True), melee.Character.FOX, 9
+    )
+    assert not _needs_custom_controller_toggle(_p(melee.Character.FOX, True, cpu, 9), melee.Character.FOX, 9)
+
 
 def test_forced_recovery_bonus_is_unhackable() -> None:
     from melee_rl.config import EnvConfig
@@ -602,3 +617,26 @@ def test_v3_upgrades_neutral_prior_opp_ledge_offstage_ent_and_cpu_gating() -> No
         assert not cur.record_episode(True, is_cpu_match=True)
     assert cur.record_episode(True, is_cpu_match=True)
     assert cur.current_cpu_level == 3
+
+
+def test_opponent_metric_tracker() -> None:
+    from melee_rl.train.ppo import OpponentMetricTracker
+
+    tracker = OpponentMetricTracker(window=10)
+    tracker.record("cpu_lv5", True, 2.0)
+    tracker.record("cpu_lv5", True, 1.0)
+    tracker.record("cpu_lv7", False, -2.0)
+    tracker.record("self_play", True, 1.0)
+
+    log = tracker.to_log_dict()
+    assert np.isclose(log["eval/win_rate"], 0.75)
+    assert np.isclose(log["eval/avg_stock_diff"], 0.5)
+    assert np.isclose(log["eval/win_rate_cpu_lv5"], 1.0)
+    assert np.isclose(log["eval/stock_diff_cpu_lv5"], 1.5)
+    assert np.isclose(log["eval/win_rate_cpu_lv7"], 0.0)
+    assert np.isclose(log["eval/stock_diff_cpu_lv7"], -2.0)
+    assert np.isclose(log["eval/win_rate_self_play"], 1.0)
+    assert "eval/win_rate_cpu_lv9" not in log
+
+    wr, sd, n = tracker.stats_for("cpu_lv5")
+    assert np.isclose(wr, 1.0) and np.isclose(sd, 1.5) and n == 2

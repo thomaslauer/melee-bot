@@ -95,17 +95,41 @@ def _needs_custom_slider_grab(
     )
 
 
+def _needs_custom_controller_toggle(
+    player: melee.PlayerState | None,
+    target_character: melee.Character,
+    target_cpu_level: int,
+) -> bool:
+    """True when P2's HMN/CPU toggle must be clicked directly on CSS.
+
+    `libmelee.MenuHelper.choose_character` skips the CPU-mode toggle block whenever
+    `player.cpu_level == target_cpu_level` (even if `controller_status` is still
+    `CONTROLLER_HUMAN` after a self-play match, since Melee remembers the port's
+    previous CPU slider value). It also never handles switching `CPU -> HUMAN`.
+    """
+    if player is None or bool(player.is_holding_cpu_slider):
+        return False
+    if target_cpu_level <= 0:
+        return player.controller_status != melee.ControllerStatus.CONTROLLER_HUMAN
+    return (
+        player.character == target_character
+        and bool(player.coin_down)
+        and player.controller_status != melee.ControllerStatus.CONTROLLER_CPU
+    )
+
+
 def _click_css_controller_toggle(
     gs: melee.GameState,
     controller: melee.Controller,
     player: melee.PlayerState,
 ) -> None:
-    """Move cursor to the port's HMN/CPU toggle banner and tap A (for CPU -> HMN switching)."""
+    """Move cursor to the port's HMN/CPU toggle banner and tap A (CPU <-> HMN switching)."""
     target_y = -2.2
     target_x = -32.2 + (15.82 * (controller.port - 1))
     wiggleroom = 1.0
     cx, cy = float(player.cursor.x), float(player.cursor.y)
     controller.release_button(melee.Button.BUTTON_A)
+    controller.release_button(melee.Button.BUTTON_B)
     if cy < target_y - wiggleroom:
         controller.tilt_analog(melee.Button.BUTTON_MAIN, 0.5, 1.0)
     elif cy > target_y + wiggleroom:
@@ -231,6 +255,10 @@ class MeleeEnv(gym.Env):
         ):
             self._quit_current_match()
 
+        # Clear any held buttons/sticks left over from the previous match (e.g. P2 holding B).
+        self.controller_p1.release_all()
+        self.controller_p2.release_all()
+
         for _ in range(max_menu_frames):
             gs = self.console.step()
             if gs is None:
@@ -262,8 +290,17 @@ class MeleeEnv(gym.Env):
                     gs.menu_state == melee.Menu.CHARACTER_SELECT
                     and is_self_play
                     and p2_css is not None
-                    and p2_css.controller_status != melee.ControllerStatus.CONTROLLER_HUMAN
+                    and bool(p2_css.is_holding_cpu_slider)
                 ):
+                    if gs.frame % 2 == 0:
+                        self.controller_p2.press_button(melee.Button.BUTTON_A)
+                    else:
+                        self.controller_p2.release_all()
+                elif (
+                    gs.menu_state == melee.Menu.CHARACTER_SELECT
+                    and _needs_custom_controller_toggle(p2_css, self.opp_character, opp_cpu_level)
+                ):
+                    assert p2_css is not None
                     _click_css_controller_toggle(gs, self.controller_p2, p2_css)
                 elif (
                     gs.menu_state == melee.Menu.CHARACTER_SELECT
@@ -282,8 +319,22 @@ class MeleeEnv(gym.Env):
                         autostart=False,
                     )
 
+        gs = self._gamestate
+        p2_dbg = gs.players.get(self.p2_port) if gs is not None else None
+        dbg = (
+            f"menu={getattr(gs, 'menu_state', None)}, "
+            f"ready={getattr(gs, 'ready_to_start', None)}, "
+            f"is_self_play={is_self_play}, target_cpu={opp_cpu_level}, "
+            f"p2=(char={getattr(p2_dbg, 'character', None)}, "
+            f"status={getattr(p2_dbg, 'controller_status', None)}, "
+            f"cpu_lv={getattr(p2_dbg, 'cpu_level', None)}, "
+            f"coin={getattr(p2_dbg, 'coin_down', None)}, "
+            f"slider={getattr(p2_dbg, 'is_holding_cpu_slider', None)}, "
+            f"cursor=({getattr(getattr(p2_dbg, 'cursor', None), 'x', None)}, "
+            f"{getattr(getattr(p2_dbg, 'cursor', None), 'y', None)}))"
+        )
         raise TimeoutError(
-            f"Timed out waiting to enter IN_GAME after {max_menu_frames} menu frames."
+            f"Timed out waiting to enter IN_GAME after {max_menu_frames} menu frames ({dbg})."
         )
 
     def _quit_current_match(self) -> None:
@@ -341,6 +392,11 @@ class MeleeEnv(gym.Env):
         self._total_dmg_taken = 0.0
         self._needs_recovery = False
         self._last_hit_frame = -10_000
+        self._episode_opponent = (
+            "self_play"
+            if self.opponent_policy is not None
+            else f"cpu_lv{int(self.env_config.cpu_level)}"
+        )
 
         obs = encode_gamestate(
             gs,
@@ -350,7 +406,11 @@ class MeleeEnv(gym.Env):
             max_projectiles=self.env_config.max_projectiles,
             include_opp_ledge=self.env_config.include_opp_ledge,
         )
-        return obs, {"frame": gs.frame, "cpu_level": self.env_config.cpu_level}
+        return obs, {
+            "frame": gs.frame,
+            "cpu_level": self.env_config.cpu_level,
+            "opponent": self._episode_opponent,
+        }
 
     @staticmethod
     def _ledge_distance(gs: melee.GameState, player: melee.PlayerState) -> float:
@@ -436,6 +496,7 @@ class MeleeEnv(gym.Env):
             info["episode"] = {
                 "won": bool(won),
                 "draw": not won and not lost,
+                "opponent": getattr(self, "_episode_opponent", f"cpu_lv{int(self.env_config.cpu_level)}"),
                 "stocks_a": self._prev_my_stocks,
                 "stocks_b": self._prev_opp_stocks,
                 "stock_diff": self._prev_my_stocks - self._prev_opp_stocks,

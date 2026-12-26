@@ -314,6 +314,50 @@ class CurriculumManager:
         return {"kind": "cpu", "level": self.current_cpu_level}
 
 
+class OpponentMetricTracker:
+    """Tracks rolling win rate and stock differential overall and per opponent bucket."""
+
+    def __init__(self, window: int = 50) -> None:
+        self.window = window
+        self.overall_wins: Deque[float] = deque(maxlen=window)
+        self.overall_stock_diffs: Deque[float] = deque(maxlen=window)
+        self.by_opp_wins: Dict[str, Deque[float]] = {}
+        self.by_opp_stock_diffs: Dict[str, Deque[float]] = {}
+
+    def record(self, opponent: str, won: bool, stock_diff: float) -> None:
+        w_val = 1.0 if won else 0.0
+        sd_val = float(stock_diff)
+        self.overall_wins.append(w_val)
+        self.overall_stock_diffs.append(sd_val)
+        if opponent not in self.by_opp_wins:
+            self.by_opp_wins[opponent] = deque(maxlen=self.window)
+            self.by_opp_stock_diffs[opponent] = deque(maxlen=self.window)
+        self.by_opp_wins[opponent].append(w_val)
+        self.by_opp_stock_diffs[opponent].append(sd_val)
+
+    def stats_for(self, opponent: str) -> Tuple[float, float, int]:
+        wins = self.by_opp_wins.get(opponent)
+        if not wins:
+            return 0.0, 0.0, 0
+        sds = self.by_opp_stock_diffs[opponent]
+        return float(np.mean(wins)), float(np.mean(sds)), len(wins)
+
+    def to_log_dict(self) -> Dict[str, float]:
+        out: Dict[str, float] = {
+            "eval/win_rate": float(np.mean(self.overall_wins)) if self.overall_wins else 0.0,
+            "eval/avg_stock_diff": (
+                float(np.mean(self.overall_stock_diffs)) if self.overall_stock_diffs else 0.0
+            ),
+        }
+        for opp in sorted(self.by_opp_wins.keys()):
+            wins = self.by_opp_wins[opp]
+            sds = self.by_opp_stock_diffs[opp]
+            if wins:
+                out[f"eval/win_rate_{opp}"] = float(np.mean(wins))
+                out[f"eval/stock_diff_{opp}"] = float(np.mean(sds))
+        return out
+
+
 def compute_schedules(
     global_step: int, ppo_cfg: PPOConfig, base_shaping_scale: float
 ) -> Tuple[float, float, float]:
@@ -454,8 +498,7 @@ def train_ppo(
             hidden = policy.initial_hidden(ppo_cfg.num_workers, device=device)
             next_done = np.zeros(ppo_cfg.num_workers, dtype=np.float32)
 
-            recent_wins: Deque[float] = deque(maxlen=50)
-            recent_stock_diffs: Deque[float] = deque(maxlen=50)
+            opp_metrics = OpponentMetricTracker(window=50)
             worker_is_cpu: List[bool] = [True] * ppo_cfg.num_workers
             start_time = time.perf_counter()
 
@@ -501,12 +544,24 @@ def train_ppo(
                     buf.values[t] = values_t.cpu().numpy()
 
                     for w_idx, info in enumerate(infos):
+                        if info.get("worker_restarted"):
+                            print(
+                                f"[Worker {w_idx} restarted at step {global_step}] "
+                                f"{info.get('error', 'unknown')}",
+                                flush=True,
+                            )
                         if "episode" in info:
                             ep = info["episode"]
-                            recent_wins.append(1.0 if ep["won"] else 0.0)
-                            recent_stock_diffs.append(float(ep["stock_diff"]))
+                            fallback_opp = (
+                                f"cpu_lv{curriculum.current_cpu_level}"
+                                if worker_is_cpu[w_idx]
+                                else "self_play"
+                            )
+                            opp_tag = str(ep.get("opponent", fallback_opp))
+                            opp_metrics.record(opp_tag, bool(ep["won"]), float(ep["stock_diff"]))
+                            is_current_cpu = opp_tag == f"cpu_lv{curriculum.current_cpu_level}"
                             advanced = curriculum.record_episode(
-                                ep["won"], is_cpu_match=worker_is_cpu[w_idx]
+                                ep["won"], is_cpu_match=is_current_cpu
                             )
                             if advanced:
                                 vec_env.set_all_cpu_level(curriculum.current_cpu_level)
@@ -545,9 +600,9 @@ def train_ppo(
                 elapsed = time.perf_counter() - start_time
                 sps = (global_step - start_step) / max(1e-6, elapsed)
                 fps = sps * env_cfg.frame_skip
-                win_rate = float(np.mean(recent_wins)) if recent_wins else 0.0
-                stock_diff = float(np.mean(recent_stock_diffs)) if recent_stock_diffs else 0.0
                 mean_reward = float(buf.rewards.mean())
+                cur_opp = f"cpu_lv{curriculum.current_cpu_level}"
+                cur_wr, cur_sd, cur_n = opp_metrics.stats_for(cur_opp)
 
                 log_dict = {
                     "train/pg_loss": metrics["pg_loss"],
@@ -561,9 +616,8 @@ def train_ppo(
                     "train/critic_warmup": float(is_critic_warmup),
                     "perf/steps_per_sec": sps,
                     "perf/game_fps": fps,
-                    "eval/win_rate": win_rate,
-                    "eval/avg_stock_diff": stock_diff,
                     "curriculum/cpu_level": float(curriculum.current_cpu_level),
+                    **opp_metrics.to_log_dict(),
                 }
                 for k, v in log_dict.items():
                     writer.add_scalar(k, v, global_step)
@@ -578,7 +632,8 @@ def train_ppo(
                 print(
                     f"[Update {update}/{total_updates} | Steps {global_step}]{warmup_tag} "
                     f"FPS={fps:.0f} | LR={lr_now:.2e} | CPU=Lv{curriculum.current_cpu_level} | "
-                    f"WinRate={win_rate:.1%} | StockDiff={stock_diff:+.2f} | "
+                    f"Lv{curriculum.current_cpu_level}WR={cur_wr:.1%}({cur_n}) | "
+                    f"StockDiff={cur_sd:+.2f} | "
                     f"PG={metrics['pg_loss']:.4f} | V={metrics['v_loss']:.4f} | Ent={metrics['entropy']:.3f}",
                     flush=True,
                 )
